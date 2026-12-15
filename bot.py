@@ -23078,17 +23078,25 @@ async def _show_product_list_locked(call, title, filter_sql="", *, page: int = 1
 
 
 
-@router.callback_query(F.data == "store:rating")
+@router.callback_query((F.data == "store:rating") | F.data.startswith("store:rating:page:"))
 async def public_store_rating(call: CallbackQuery):
+    values=(1,) if call.data=="store:rating" else callback_positive_numbers(call.data.removeprefix("store:rating:"),"page")
+    if not values:return await safe_callback_notice(call,"Halaman rating tidak valid.",show_alert=True)
+    page_size=5
     conn=None
     try:
         conn=db()
+        conn.execute("BEGIN")
         summary=store_rating_summary(conn)
+        total_reviews=summary["with_comment"]
+        total_pages=max(1,(total_reviews+page_size-1)//page_size)
+        page=min(values[0],total_pages)
+        offset=(page-1)*page_size
         rows=conn.execute(
             """SELECT rating,comment,created_at FROM reviews
                WHERE TRIM(COALESCE(comment,''),char(9)||char(10)||char(13)||' ')!=''
                  AND rating IN (1,2,3,4,5)
-               ORDER BY created_at DESC,id DESC LIMIT 5"""
+               ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?""",(page_size,offset)
         ).fetchall()
     except sqlite3.Error:
         logging.exception("Store rating view failed")
@@ -23109,8 +23117,13 @@ async def public_store_rating(call: CallbackQuery):
         sections.append("💬 <b>ULASAN TERBARU</b>\n\n"+"\n\n".join(cards))
     else:
         sections.append("💬 Belum ada ulasan tertulis.")
+    navigation=[]
+    if page>1:
+        navigation.append([InlineKeyboardButton(text="⬅️ Halaman Sebelumnya",callback_data=f"store:rating:page:{page-1}")])
+    if page<total_pages:
+        navigation.append([InlineKeyboardButton(text="Halaman Berikutnya ➡️",callback_data=f"store:rating:page:{page+1}")])
     await safe_edit_or_answer(call,"\n\n".join(sections),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=navigation+[
             [InlineKeyboardButton(text="🔄 Segarkan Rating",callback_data="store:rating")],
             [InlineKeyboardButton(text="⬅️ Kembali ke /start",callback_data="start:view")]
         ]),parse_mode="HTML")

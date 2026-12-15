@@ -1715,17 +1715,20 @@ class Gateway:
         """Reconcile a prior process invoice using GET only; never reset/erase it."""
         try:
             row = await self.refresh(ident, allow_cancel=False, prepare_image=False)
-        except (GatewayError, sqlite3.Error):
+        except (GatewayError, sqlite3.Error) as exc:
             row = self.transaction(ident)
+            if row['purpose'] == 'topup' and row['state'] == 'PENDING' and isinstance(exc, sqlite3.Error):
+                raise  # A stale local PENDING is not a successful provider check.
         return None if row['state'] in {'FAILED', 'CANCELLED'} else row
 
     async def show_prior_hold(self, call, ident):
         row = self.transaction(ident, call.from_user.id)
-        if row['purpose'] == 'order':
+        if row['purpose'] in {'order', 'topup'}:
             # Opening checkout is an explicit request for this invoice. A restart
             # alone still never resends an old QR to the buyer.
             self.requested_qr_ids.add(ident)
-            if row['state'] == 'PENDING' and not row['cancel_requested'] and row['error'] in {'', 'IMAGE'}:
+            if (row['state'] == 'PENDING' and not row['cancel_requested'] and row['error'] in {'', 'IMAGE'}
+                    and (row['purpose'] == 'order' or row['expires_at'] > time.time())):
                 return await self.show_payment(call, ident)
         text = ('<b>Pemeriksaan pembayaran sebelumnya</b>\n\n'
                 'Belum ada invoice baru dibuat. ' +
@@ -1883,7 +1886,7 @@ class Gateway:
                 if not getattr(lock, '_waiters', None):
                     self.delivery_locks.pop(order_id, None)
 
-    async def buyer_guard(self, call):
+    async def buyer_guard(self, call, *, topup_amount=None):
         if (not call.message or str(call.message.chat.type) != 'private'
                 or call.message.chat.id != call.from_user.id or self.host.security_blocked(call.from_user.id)):
             raise GatewayError('FORBIDDEN')
@@ -1898,8 +1901,12 @@ class Gateway:
             raise GatewayError('RATE_LIMIT')
         self.bot = call.bot
         await self.host.safe_callback_notice(call)
-        await self.render_checkout_start(call)
+        prior = self.resumable('topup', call.from_user.id, amount=topup_amount) if topup_amount is not None else None
+        # Recovery edits the original invoice. Do not leave a different menu loading.
+        if not prior or not (self.payment_view_message(prior) or prior['qr_messages']):
+            await self.render_checkout_start(call)
         await self.ensure_profile()  # Automatic auth after acknowledging the click, before invoice creation.
+        return prior
 
     async def render_checkout_start(self, call):
         source = self.editable_payment_message(call)
@@ -2118,11 +2125,10 @@ class Gateway:
             await self.show_payment(call, row['id'])
 
     async def topup(self, call, amount, state=None):
-        await self.buyer_guard(call)
         amount = money(amount, positive=True)
+        prior = await self.buyer_guard(call, topup_amount=amount)
         if amount < max(500, self.host.get_min_topup()):
             raise GatewayError('MIN_AMOUNT')
-        prior = self.resumable('topup', call.from_user.id, amount=amount)
         if prior and self.is_prior_session(prior):
             prior = await self.prior_checkout(prior['id'])
             if prior:
@@ -2240,6 +2246,8 @@ class Gateway:
             row = self.transaction(ident, call.from_user.id, conn=conn)
             row.pop('cancel_prompt', None)
             self.save(conn, row)
+        if row['purpose'] == 'topup' and self.is_prior_session(row):
+            return await self.show_status(call, ident)
         return await self.show_payment(call, ident)
 
     def remember_payment_message(self, ident, user, message_id):
@@ -2326,8 +2334,11 @@ class Gateway:
             elif not automatic and not row.get('qr_view_fallback_started'):
                 self.bind_payment_view(ident, row['user_id'], self.editable_payment_message(call))
             row = self.transaction(ident, call.from_user.id)
-        if not automatic and row['purpose'] == 'order':
+        prior_topup = row['purpose'] == 'topup' and self.is_prior_session(row)
+        if not automatic and (row['purpose'] == 'order' or prior_topup):
             self.requested_qr_ids.add(ident)
+        if prior_topup and row['error'] not in {'', 'IMAGE'}:
+            return None if automatic else await self.show_status(call, ident, refresh=False)
         if automatic and (not self.can_auto_deliver(row) or row['qr_messages'] or row.get('qr_send_retry_at', 0) > time.time()):
             return
         if row['state'] == 'PENDING' and not row['cancel_requested'] and not self.proof().get('approved'):
@@ -2751,7 +2762,7 @@ class Gateway:
                     pass  # Preserve payment data even when diagnostics storage is unavailable.
 
     def can_auto_deliver(self, row):
-        return not self.is_prior_session(row) or (row['purpose'] == 'order' and row['id'] in self.requested_qr_ids)
+        return not self.is_prior_session(row) or row['id'] in self.requested_qr_ids
 
     async def deliver_pending_qr(self, ident):
         """Send a recovered current-process invoice; old invoices stay opt-in."""
@@ -2784,8 +2795,12 @@ class Gateway:
             await self.host.payment_receipts.notify(self.host, call.bot, row['purpose'], row['entity_id'])
             await self.retire_paid_messages(call.bot, ident)
             return
-        if refresh and row['state'] == 'PENDING' and self.has_qr(row) and row['expires_at'] > time.time():
-            return await self.show_payment(call, ident)
+        if refresh and row['state'] == 'PENDING' and row['expires_at'] > time.time():
+            if self.has_qr(row):
+                return await self.show_payment(call, ident)
+            # The buyer may have reopened the invoice during image backoff.
+            if row['purpose'] == 'topup' and self.is_prior_session(row) and not row['cancel_requested']:
+                self.requested_qr_ids.add(ident)
         await self.render_payment_status(call, ident)
 
     async def cancel(self, call, ident, *, admin=False, nonce=None):
