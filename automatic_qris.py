@@ -16,7 +16,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from klikqris_gateway import GatewayError, buyer_error
 
 METHODS = frozenset({'KLIKQRIS_AUTO', 'PAYINAJA_AUTO'})
-ADAPTER_VERSION = '17.75'
+ADAPTER_VERSION = '17.76'
 
 
 async def poll_batch(items, operation, *, concurrency=3):
@@ -453,6 +453,10 @@ async def checkout(host, call, bot, state, variant, qty, *, request_id=None):
 
 def checkout_error_text(exc):
     code = getattr(exc, 'code', '')
+    if code == 'MIN_AMOUNT':
+        return 'Minimum QRIS Otomatis Rp500 setelah diskon. Pilih metode pembayaran lain.'
+    if code == 'LIMIT' and getattr(exc, 'checkout_reason', ''):
+        return exc.checkout_reason
     if code in {'STOCK', 'FORBIDDEN', 'RATE_LIMIT', 'LIMIT'}:
         return {'STOCK': 'Stok tidak mencukupi.', 'FORBIDDEN': 'Akses pembayaran ditolak.',
                 'RATE_LIMIT': 'Terlalu banyak permintaan pembayaran. Tunggu sebentar.',

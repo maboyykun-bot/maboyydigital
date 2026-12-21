@@ -238,7 +238,7 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.75"
+BOT_VERSION = "17.76"
 SCHEMA_VERSION = 208
 
 CHECKOUT_TERMS_SHORT = (
@@ -3796,10 +3796,6 @@ async def fulfill_order(order_id: int, bot: Bot) -> bool:
 
 
 async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
-    once = am_once_order(order_id)
-    if once:
-        # Native payment enqueues the paid worker atomically. Never allocate stock.
-        return once['state'] == 'SUCCESS' and bool(once['delivered'])
     vip_result=await fulfill_tools_vip_order(order_id,bot)
     if vip_result is not None:return vip_result
     payment_receipts.queue(_otp_sys.modules[__name__], "order", order_id)
@@ -3814,12 +3810,21 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
     """
     conn = db()
     conn.execute("BEGIN IMMEDIATE")
-    order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+    # Read the service reservation with the order, without opening a separate
+    # AM connection for each catalog delivery. Only the AM worker fulfills it.
+    order = conn.execute("""SELECT o.*,a.state AS once_state,a.delivered AS once_delivered
+        FROM orders o LEFT JOIN tools_am_once a ON a.order_id=o.id WHERE o.id=?""",
+        (order_id,)).fetchone()
 
     if not order:
         conn.rollback()
         conn.close()
         return False
+
+    if order["once_state"] is not None:
+        conn.rollback()
+        conn.close()
+        return order["once_state"] == 'SUCCESS' and bool(order["once_delivered"])
 
     if order["fulfillment_status"] == "delivered":
         conn.rollback()
@@ -38188,6 +38193,7 @@ async def silent_recovery_loop(bot: Bot):
         passed,failed,untested=self_test_groups(txchecks)
         failed_checks=[name for name,ok,detail in failed]
         untested_checks=[name for name,ok,detail in untested]
+        create_failure=next((detail for name,_,detail in failed if name=="Payinaja Create"), "")
 
         if ADMIN_ID:
             try:
@@ -38197,6 +38203,7 @@ async def silent_recovery_loop(bot: Bot):
                     f"{'⚠️ Perlu pemeriksaan' if failed_checks else '⏳ Belum semua diuji' if untested_checks else '✅ Sistem siap'}\n"
                     f"🧪 Self-test: <b>{len(passed)}/{len(txchecks)} lolos</b>\n"
                     + (f"❌ Gagal: <b>{html.escape(', '.join(failed_checks))}</b>\n" if failed_checks else "")
+                    + (f"🔎 Riwayat create terakhir (tanpa invoice uji)\n{html.escape(create_failure)}\n" if create_failure else "")
                     + (f"⏳ Belum diuji: <b>{html.escape(', '.join(untested_checks))}</b>\n" if untested_checks else "")
                     + "\n♻️ <b>Recovery</b>\n"
                     f"✅ Order recovered: <b>{results['recovered_orders']}</b>\n"
@@ -38225,7 +38232,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.75"
+EXPECTED_SOURCE_VERSION = "17.76"
 
 
 def source_integrity_self_test():

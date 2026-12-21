@@ -42,7 +42,7 @@ PREFIX = 'payi:'
 LABEL = '⚡ QRIS Otomatis'
 FINAL = {'SETTLED', 'SETTLED_BALANCE', 'FAILED', 'CANCELLED'}
 TX_PREFIX = 'payinaja.tx.'
-ADAPTER_VERSION = '17.75'
+ADAPTER_VERSION = '17.76'
 QR_BLOCKING_ERRORS = frozenset({'SCHEMA', 'MISMATCH', 'AUTH', 'ACCOUNT_CHANGED', 'DUPLICATE_REFERENCE'})
 DENIAL_LIMIT = 16384
 UPSTREAM_LIMIT = 16384
@@ -1133,7 +1133,14 @@ class Gateway:
                                str(profile.get('http_status') or '-') + '). Self-test tidak membuat invoice.')
             return None, 'Belum diuji: belum ada bukti create untuk server terpilih dengan key aktif. Self-test tidak membuat invoice.'
         if proof.get('error') and not proof.get('resolved_at'):
-            return False, str(proof['error']) + ' • HTTP ' + str(proof.get('http_status') or '-')
+            code = str(proof['error'])
+            if not re.fullmatch('[A-Z_]{1,40}', code):
+                code = 'UNKNOWN'
+            http = str(proof.get('http_status') or '-')
+            when = self.host.payment_receipts.format_wib(proof.get('checked_at'), compact=True)
+            source = 'Produk /start' if proof.get('shop_checkout') else 'Invoice'
+            return False, (f"{source} • server {proof['server']} • {when}\n"
+                           f"{code} • HTTP {http if re.fullmatch('[1-5][0-9]{2}', http) else '-'}")
         if proof.get('resolution_status') == 'FAILED':
             return False, 'Provider mengonfirmasi invoice gagal; QR tidak tersedia untuk tagihan tersebut.'
         if proof.get('resolution_status') == 'CANCELLED':
@@ -1178,7 +1185,7 @@ class Gateway:
                     and native['provider_reference'] == row['provider_id'] and native['payment_total'] == row['total_amount']
                     and base == row['amount'])
 
-    def reserve(self, conn, purpose, entity, user, amount):
+    def reserve(self, conn, purpose, entity, user, amount, *, shop_checkout=False):
         if not self.ready():
             raise GatewayError('NOT_READY')
         existing = self.linked(purpose, entity, conn)
@@ -1197,6 +1204,8 @@ class Gateway:
                    verified_at=0, verified_total=None, verified_status='', verification_mac='',
                    qris_cipher=None, qr_image_cipher=None, qr_source_cipher=None, qr_messages=[], delivery_owner=None, delivery_until=0,
                    reconcile_offset=0, sandbox=0, cleanup_at=0, retention_done=False)
+        if shop_checkout and purpose == 'order':
+            row['shop_checkout'] = True  # Set only by the native catalog, never by a callback.
         self.save(conn, row)
         return row
 
@@ -1462,8 +1471,16 @@ class Gateway:
                 row.update(state='FAILED', error='EXPIRED', lease_owner=None, lease_until=0)
                 self.save(conn, row)
                 return row
+            # The HTTP client refuses all requests during a local Retry-After
+            # window. Keep this unsent draft for the existing NEW poll worker.
+            # Once dispatch starts, an uncertain POST must never be replayed.
+            cooldown = self.api.cooldown_until if row.get('shop_checkout') else 0
+            if cooldown > time.time():
+                row.update(error='RATE_LIMIT', next_poll_at=min(cooldown, row['expires_at']))
+                self.save(conn, row)
+                return row
             row.update(state='REQUESTING', lease_owner=token, lease_until=time.time() + self.config.create_timeout + 30,
-                       request_started_at=time.time(), next_poll_at=time.time() + 15)
+                       error='', request_started_at=time.time(), next_poll_at=time.time() + 15)
             self.save(conn, row)
         try:
             result = await self.api.create(row['reference'], row['amount'], row['server'])
@@ -1505,6 +1522,8 @@ class Gateway:
                     self.save(conn, current)
                     detail = self.diagnostic(exc, 'create', conn=conn)
                     detail.update(error=detail['code'], success=False, transaction_id=ident, server=row['server'])
+                    if row.get('shop_checkout'):
+                        detail['shop_checkout'] = True
                     current['diagnostic'] = detail
                     current['create_diagnostic'] = detail
                     self.save(conn, current)
@@ -1585,6 +1604,8 @@ class Gateway:
 
     async def refresh(self, ident, *, allow_cancel=True, prepare_image=True, settle_payment=True):
         row = self.transaction(ident)
+        if row.get('shop_checkout') and row['state'] == 'NEW' and not row['request_started_at']:
+            return row  # No provider invoice to look up yet.
         if row['state'] in FINAL | {'REVIEW'}:
             return row
         if row['state'] == 'PAID_VERIFIED':
@@ -1902,8 +1923,9 @@ class Gateway:
         self.bot = call.bot
         await self.host.safe_callback_notice(call)
         prior = self.resumable('topup', call.from_user.id, amount=topup_amount) if topup_amount is not None else None
-        # Recovery edits the original invoice. Do not leave a different menu loading.
-        if not prior or not (self.payment_view_message(prior) or prior['qr_messages']):
+        # Shop checkout renders its own bound progress card with cancellation.
+        # Top-up recovery must not leave a different menu loading.
+        if topup_amount is not None and (not prior or not (self.payment_view_message(prior) or prior['qr_messages'])):
             await self.render_checkout_start(call)
         await self.ensure_profile()  # Automatic auth after acknowledging the click, before invoice creation.
         return prior
@@ -2002,7 +2024,7 @@ class Gateway:
             try:
                 await asyncio.wait_for(call.bot.edit_message_text(chat_id=row['user_id'], message_id=anchor,
                     text=self.status_text(row), reply_markup=self.user_keyboard(row), parse_mode='HTML'),
-                    timeout=self.config.timeout + 15)
+                    timeout=2 if row.get('shop_checkout') else self.config.timeout + 15)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2074,9 +2096,11 @@ class Gateway:
             return await self.host.require_family_checkout_gmail(call, state, product, variant_id, qty, data)
         async with self.host.purchase_lock(call.from_user.id):
             if not request_row():
-                allowed, _ = self.host.anti_abuse_checkout(call.from_user.id, METHOD)
+                allowed, reason = self.host.anti_abuse_checkout(call.from_user.id, METHOD)
                 if not allowed:
-                    raise GatewayError('LIMIT')
+                    exc = GatewayError('LIMIT')
+                    exc.checkout_reason = reason
+                    raise exc
             with self.connection(True) as conn:
                 row = request_row(conn)
                 if row is None:
@@ -2107,7 +2131,7 @@ class Gateway:
                         created_at,voucher_code,discount_amount) VALUES(?,?,?,?,?,?,?,'pending',?,'unpaid',?,0,?,1,'',?,?,?)""",
                         (call.from_user.id, call.from_user.username or '', product['id'], variant_id, qty, unit, subtotal,
                          METHOD, note, amount, datetime.now().isoformat(timespec='seconds'), voucher, discount)).lastrowid
-                    row = self.reserve(conn, 'order', entity, call.from_user.id, amount)
+                    row = self.reserve(conn, 'order', entity, call.from_user.id, amount, shop_checkout=True)
                     self.host.automatic_qris.save_checkout_request(self.host, 'payinaja', conn, call.from_user.id,
                         variant_id, qty, request_id, row['id'])
             if row['state'] == 'NEW':
@@ -2160,7 +2184,10 @@ class Gateway:
 
     def user_keyboard(self, row):
         rows = []
-        if row['purpose'] != 'order':
+        waiting_for_qr = (row.get('shop_checkout') and not row['cancel_requested']
+                          and row['state'] in {'NEW', 'REQUESTING', 'CREATE_UNKNOWN', 'PENDING'}
+                          and not self.has_qr(row))
+        if row['purpose'] != 'order' or waiting_for_qr:
             rows.append([InlineKeyboardButton(text='🔄 Periksa Pembatalan' if row['cancel_requested'] else '🔄 Cek Status',
                                              callback_data=PREFIX + 'u:check:' + row['id'])])
         if row['state'] not in FINAL | {'REVIEW', 'PAID_VERIFIED'} and not row['cancel_requested']:
@@ -2175,7 +2202,7 @@ class Gateway:
                       SETTLED_BALANCE='Pembayaran masuk ke saldo', CANCELLED_LOCAL='Pembatalan diajukan; menunggu konfirmasi Payinaja',
                       CANCELLED='Dibatalkan', FAILED='Pembayaran gagal / kedaluwarsa', REVIEW='Perlu pemeriksaan owner')
         text = LABEL + ' • <b>MABOYY DIGITAL</b>\n🧾 ' + html.escape(invoice) + '\n'
-        once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' else None
+        once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' and not row.get('shop_checkout') else None
         if once:
             text += '🎬 Aktivasi AM Sekali Klik • 1 Akun\n'
         text += ('💰 Nominal saldo: ' if row['purpose'] == 'topup' else '💵 Harga pesanan: ') + self.host.rupiah(row['amount']) + '\n'
@@ -2189,6 +2216,8 @@ class Gateway:
                      + ' otomatis masuk ke saldo bot kamu. Biaya admin QRIS tidak termasuk refund.\n'
                        'Selesaikan pembayaran sebelum batas waktu berakhir.\n')
         text += '📌 Status: ' + states.get(row['state'], 'Sedang diperiksa') + '\n'
+        if row['state'] == 'NEW' and row['error'] == 'RATE_LIMIT':
+            text += 'Layanan QRIS sedang sibuk. Bot akan melanjutkan otomatis. Jangan buat pesanan baru.\n'
         if row['state'] == 'PENDING' and row['error'] not in {'', 'IMAGE'}:
             text += 'Verifikasi sedang dicoba ulang. Jika sudah membayar, jangan bayar lagi.\n'
         if row['error'] == 'ACCOUNT_CHANGED':
@@ -2789,6 +2818,8 @@ class Gateway:
     async def show_status(self, call, ident, *, refresh=True, admin=False):
         row = self.transaction(ident, call.from_user.id, admin=admin)
         self.bot = call.bot
+        if refresh and not admin and row.get('shop_checkout') and row['state'] not in FINAL:
+            self.requested_qr_ids.add(ident)
         if refresh:
             try:
                 row = await self.refresh(ident)
@@ -3054,7 +3085,7 @@ class Gateway:
             row = self.transaction(ident)
             if not self.paid_proof(row):
                 continue
-            once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' else None
+            once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' and not row.get('shop_checkout') else None
             refunded = once and once['state'] == 'REFUNDED'
             if row['state'] == 'SETTLED_BALANCE' or refunded:
                 with self.connection(True) as conn:
