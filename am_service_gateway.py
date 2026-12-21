@@ -1,4 +1,4 @@
-"""Owner Auto Create and a separate worker for verified paid activations.
+"""Owner Auto Create and a separate worker for paid and VIP activations.
 
 Settings hold safe job metadata and durable, one-way dispatch claims. A callback
 ticket is the job ID, so replaying a Telegram button cannot create another job.
@@ -25,7 +25,7 @@ from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMa
 from am_service_client import BASE_URL, AMServiceClient, AMServiceConfig, AMServiceError, _magic_link
 
 
-ADAPTER_VERSION = '17.74'
+ADAPTER_VERSION = '17.75'
 JOB_PREFIX = 'amservice.job.'
 DUE_PREFIX = 'amservice.due.'
 VIEW_PREFIX = 'amservice.view.'
@@ -999,8 +999,9 @@ class PaidGateway(Gateway):
         # The original owner job queue cannot discover or dispatch these jobs.
         job['plan_name'] = ''
         changed = conn.execute("""UPDATE tools_am_once SET job=?,updated_at=?
-            WHERE id=? AND order_id=? AND user_id=? AND state IN ('PROCESSING','VERIFYING')
-            AND payment_status='paid' AND refund_idr=0""",
+            WHERE id=? AND order_id IS ? AND user_id=? AND state IN ('PROCESSING','VERIFYING')
+            AND refund_idr=0 AND ((order_id IS NOT NULL AND payment_status='paid')
+              OR (order_id IS NULL AND method='VIP' AND payment_status='included' AND total_idr=0))""",
             (json.dumps(job, separators=(',', ':')), time.time(), job['id'],
              job['order_id'], job['buyer'])).rowcount
         if changed != 1:
@@ -1019,11 +1020,13 @@ class PaidGateway(Gateway):
 
     def _mailbox(self, job):
         address = job['address']
+        # VIP has no invoice. Use a stable, job-local mailbox binding.
+        mailbox_id = job['order_id'] or (int(job['id'], 16) + 1)
         if (not re.fullmatch(r'mb[a-f0-9]{32}@grabmail\.io', address)
-                or job['mailbox_id'] not in (0, job['order_id'])):
+                or job['mailbox_id'] not in (0, mailbox_id)):
             raise ValueError('MAILBOX_MISMATCH')
         return dict(provider='grabmail', address=address, provider_account_id=address.split('@')[0],
-                    id=job['order_id'], owner_id=job['owner_id'], state='ready')
+                    id=mailbox_id, owner_id=job['owner_id'], state='ready')
 
     async def _create_mailbox(self, job):
         mailbox = self._mailbox(job)
