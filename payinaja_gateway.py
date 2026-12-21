@@ -42,7 +42,7 @@ PREFIX = 'payi:'
 LABEL = '⚡ QRIS Otomatis'
 FINAL = {'SETTLED', 'SETTLED_BALANCE', 'FAILED', 'CANCELLED'}
 TX_PREFIX = 'payinaja.tx.'
-ADAPTER_VERSION = '17.71'
+ADAPTER_VERSION = '17.73'
 QR_BLOCKING_ERRORS = frozenset({'SCHEMA', 'MISMATCH', 'AUTH', 'ACCOUNT_CHANGED', 'DUPLICATE_REFERENCE'})
 DENIAL_LIMIT = 16384
 UPSTREAM_LIMIT = 16384
@@ -3380,7 +3380,7 @@ class Gateway:
                 'Profil dan invoice diperiksa otomatis saat checkout. '
                 'Pembayaran diverifikasi lewat API status; callback H2H tidak dipakai.\n'
                 'Profil approved tidak membuktikan pembuatan QR berhasil.\n'
-                'Kredensial tidak ditampilkan. Key KlikQRIS tidak dipakai untuk Payinaja.\n')
+                'Kredensial tidak ditampilkan.\n')
         if last:
             text += ('\nCreate terakhir: ' + html.escape(str(last.get('code') or 'UNKNOWN'))
                      + ' • HTTP: ' + str(last.get('http_status') or '-')
@@ -3478,7 +3478,7 @@ class Gateway:
             [('📊 Riwayat', 'history', '0'), ('⏳ Pending', 'pending', '0')],
             [('🔄 Rekonsiliasi', 'reconcile', None)],
             [('⚙️ Pilih Server QRIS', 'servers', None)],
-            [('⚙️ Pilih Provider', 'providers', None)], [('⬅️ Pengaturan Pembayaran', 'back', None)]]
+            [('⬅️ Pengaturan Pembayaran', 'back', None)]]
         await self.host.safe_edit_or_answer(call, text, parse_mode='HTML', reply_markup=self.owner_keyboard(controls))
 
     async def owner_server_menu(self, call):

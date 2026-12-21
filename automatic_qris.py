@@ -1,5 +1,4 @@
-"""Choose a provider for NEW invoices; existing payments keep their original provider."""
-import os
+"""Only PayinAja can issue invoices. Existing payments keep their original provider."""
 import hashlib
 import json
 import re
@@ -14,10 +13,10 @@ from contextlib import asynccontextmanager
 from aiogram import F
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from klikqris_gateway import GatewayError, buyer_error, environment_value
+from klikqris_gateway import GatewayError, buyer_error
 
 METHODS = frozenset({'KLIKQRIS_AUTO', 'PAYINAJA_AUTO'})
-ADAPTER_VERSION = '17.71'
+ADAPTER_VERSION = '17.73'
 
 
 async def poll_batch(items, operation, *, concurrency=3):
@@ -276,7 +275,7 @@ def save_checkout_request(host, provider, conn, user, variant, qty, token, trans
     if token is None:
         return
     key = _request_key(user, variant, qty, token)
-    if provider not in {'klikqris', 'payinaja'} or not re.fullmatch('[A-Za-z0-9_-]{1,96}', transaction_id):
+    if provider != 'payinaja' or not re.fullmatch('[A-Za-z0-9_-]{1,96}', transaction_id):
         raise GatewayError('INPUT')
     record = dict(version=1, user_id=user, provider=provider, variant_id=variant, qty=qty,
                   transaction_id=transaction_id)
@@ -292,22 +291,12 @@ def managed(row):
 
 
 def selected(host):
-    value, _ = environment_value('AUTO_QRIS_PROVIDER')
-    if not value:
-        conn = host.db()
-        try:
-            found = conn.execute("SELECT value FROM settings WHERE key='auto_qris_provider'").fetchone()
-            value = found[0] if found else 'klikqris'
-        finally:
-            conn.close()
-    name = value.strip().lower()
-    if name not in {'klikqris', 'payinaja'}:
-        raise GatewayError('CONFIG')
-    return name
+    # Old settings and AUTO_QRIS_PROVIDER cannot re-enable another provider.
+    return 'payinaja'
 
 
 def active(host):
-    return host.PAYINAJA_GATEWAY if selected(host) == 'payinaja' else host.KLIKQRIS_GATEWAY
+    return host.PAYINAJA_GATEWAY
 
 
 def ready(host):
@@ -323,21 +312,15 @@ def available(host):
 
 
 def handles_checkout(host):
-    try:
-        return selected(host) == 'payinaja' or ready(host)
-    except (GatewayError, sqlite3.Error):
-        return True  # Surface CONFIG; never fall through to another provider.
+    return True  # An unavailable PayinAja must not fall through to ShopeePay.
 
 
 def legacy_allowed(host):
-    try:
-        return selected(host) == 'klikqris'
-    except (GatewayError, sqlite3.Error):
-        return False
+    return False
 
 
 def active_method(host):
-    return 'PAYINAJA_AUTO' if selected(host) == 'payinaja' else 'KLIKQRIS_AUTO'
+    return 'PAYINAJA_AUTO'
 
 
 def for_native(host, purpose, entity, conn=None):
@@ -380,21 +363,13 @@ def payment_authorized(host, conn, purpose, entity, *, settled=False):
 
 
 def record_failure(host, exc):
-    provider = getattr(exc, 'provider', None)
-    if provider is None:
-        try:
-            provider = selected(host)
-        except (GatewayError, sqlite3.Error):
-            provider = 'klikqris'
-    if provider == 'payinaja':
-        return host.PAYINAJA_GATEWAY.diagnostic(exc, 'checkout')
-    return host.KLIKQRIS_GATEWAY.record_checkout_failure(exc)
+    if getattr(exc, 'provider', None) == 'klikqris':
+        return host.KLIKQRIS_GATEWAY.record_checkout_failure(exc)
+    return host.PAYINAJA_GATEWAY.diagnostic(exc, 'checkout')
 
 
 def other_pending(host, purpose, user, *, variant=None, qty=None, amount=None):
-    if selected(host) == 'klikqris':
-        row = host.PAYINAJA_GATEWAY.resumable(purpose, user, variant=variant, qty=qty, amount=amount)
-        return (host.PAYINAJA_GATEWAY, row) if row else (None, None)
+    # A pre-existing invoice must not be replaced or charged a second time.
     gateway = host.KLIKQRIS_GATEWAY
     if purpose == 'order':
         sql = """SELECT t.* FROM klikqris_transactions t JOIN orders n ON n.id=t.entity_id
@@ -420,37 +395,24 @@ async def checkout(host, call, bot, state, variant, qty, *, request_id=None):
     if not call.message or str(call.message.chat.type) != 'private' or call.message.chat.id != call.from_user.id:
         raise GatewayError('FORBIDDEN')
     await host.safe_callback_notice(call)
-    async def progress(gateway):
-        if gateway is not host.PAYINAJA_GATEWAY:
-            await host.safe_edit_or_answer(call, '⏳ <b>Menyiapkan QRIS Otomatis</b>\n\nMohon tunggu, bot sedang menyiapkan pembayaran.',
-                parse_mode='HTML', reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text='🏠 Menu Awal', callback_data='home')]]))
-    gateway = None
+    gateway = active(host)
     try:
         if request_id is not None:
             record = load_checkout_request(host, call.from_user.id, variant, qty, request_id)
-            name = record['provider'] if record else selected(host)
-            gateway = host.PAYINAJA_GATEWAY if name == 'payinaja' else host.KLIKQRIS_GATEWAY
-            await progress(gateway)
             if record:
+                name = record['provider']
                 row = checkout_request_row(host, name, call.from_user.id, variant, qty, request_id)
+                if name == 'klikqris':
+                    gateway = host.KLIKQRIS_GATEWAY
+                    return await gateway.show_status(call, row['id'])
                 if row['state'] != 'NEW':
                     return await gateway.show_status(call, row['id'])
-            return await gateway.checkout(call, bot, state, variant, qty, request_id=request_id)
-        gateway, row = other_pending(host, 'order', call.from_user.id, variant=variant, qty=qty)
-        if row and gateway is host.PAYINAJA_GATEWAY and gateway.is_prior_session(row):
-            row = await gateway.prior_checkout(row['id'])
+        else:
+            prior, row = other_pending(host, 'order', call.from_user.id, variant=variant, qty=qty)
             if row:
-                return await gateway.show_prior_hold(call, row['id'])
-            gateway = None
-        gateway = gateway or active(host)
-        await progress(gateway)
-        if row:
-            # Read/check the old invoice. Never replace it using another provider.
-            if gateway is host.PAYINAJA_GATEWAY and row['cancel_requested']:
-                return await gateway.show_existing_cancellation(call, row['id'])
-            return await gateway.show_status(call, row['id'])
-        return await gateway.checkout(call, bot, state, variant, qty)
+                gateway = prior
+                return await gateway.show_status(call, row['id'])
+        return await host.PAYINAJA_GATEWAY.checkout(call, bot, state, variant, qty, request_id=request_id)
     except (GatewayError, sqlite3.Error) as exc:
         if getattr(exc, 'code', '') == 'CHECKOUT_BOUND' and request_id is not None:
             record = load_checkout_request(host, call.from_user.id, variant, qty, request_id)
@@ -518,20 +480,8 @@ async def prompt_buyer_cancel(host, call, purpose, entity):
 async def owner_provider_menu(host, call):
     if not host.is_owner(call.from_user.id):
         raise GatewayError('FORBIDDEN')
-    try:
-        name = selected(host)
-    except GatewayError:
-        name = 'Konfigurasi AUTO_QRIS_PROVIDER perlu diperbaiki'
-    text = ('⚙️ <b>PROVIDER QRIS OTOMATIS</b>\n\nPilihan untuk invoice baru: ' + name +
-            '\nInvoice existing tetap diperiksa melalui provider asal. Pemilihan tidak membuat invoice atau mengaktifkan gateway.'
-            '\nAUTO_QRIS_PROVIDER nonkosong di hosting mengalahkan database; nilai kosong mengikuti pilihan database.')
-    rows = [
-        [InlineKeyboardButton(text='Pilih KlikQRIS', callback_data='qrpg:select:klikqris'),
-         InlineKeyboardButton(text='Pilih Payinaja', callback_data='qrpg:select:payinaja')],
-        [InlineKeyboardButton(text='Panel KlikQRIS', callback_data='qrpg:open:klikqris'),
-         InlineKeyboardButton(text='Panel Payinaja', callback_data='qrpg:open:payinaja')],
-        [InlineKeyboardButton(text='⬅️ Kembali', callback_data='owner:auto_qris')]]
-    await host.safe_edit_or_answer(call, text, parse_mode='HTML', reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    # Old provider buttons now open the sole supported panel.
+    return await host.PAYINAJA_GATEWAY.owner_panel(call)
 
 
 def register(router, host):
@@ -548,26 +498,12 @@ def register(router, host):
     async def automatic_qris_owner(call, state):
         try:
             await guard(call)
-            await state.clear()
             if call.data == 'owner:auto_qris':
-                return await active(host).owner_panel(call)
-            parts = str(call.data).split(':')
-            if parts == ['qrpg', 'menu']:
-                return await owner_provider_menu(host, call)
-            if len(parts) != 3 or parts[1] not in {'select', 'open'} or parts[2] not in {'klikqris', 'payinaja'}:
-                raise GatewayError('INPUT')
-            if parts[1] == 'select':
-                override, _ = environment_value('AUTO_QRIS_PROVIDER')
-                if override and selected(host) != parts[2]:
-                    raise GatewayError('CONFIG')
-                with host.db() as conn:
-                    host.begin_immediate_retry(conn)
-                    conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('auto_qris_provider',?)", (parts[2],))
-            gateway = host.PAYINAJA_GATEWAY if parts[2] == 'payinaja' else host.KLIKQRIS_GATEWAY
-            await gateway.owner_panel(call)
+                await state.clear()
+            return await owner_provider_menu(host, call)
         except (GatewayError, sqlite3.Error) as exc:
             text = ('Akses ditolak.' if getattr(exc, 'code', '') == 'FORBIDDEN' else
-                    'Provider belum dapat dipilih. Periksa AUTO_QRIS_PROVIDER dan database hosting.')
+                    'Panel PayinAja belum dapat dibuka. Coba kembali nanti.')
             await host.safe_callback_notice(call, text, show_alert=True)
 
     @router.callback_query(F.data.startswith('topupmethod:auto:'))
@@ -582,14 +518,7 @@ def register(router, host):
             amount = int(parts[2])
             await host.safe_callback_notice(call)
             gateway, row = other_pending(host, 'topup', call.from_user.id, amount=amount)
-            if row and gateway is host.PAYINAJA_GATEWAY and gateway.is_prior_session(row):
-                row = await gateway.prior_checkout(row['id'])
-                if row:
-                    return await gateway.show_prior_hold(call, row['id'])
-                gateway = None
             if row:
-                if gateway is host.PAYINAJA_GATEWAY and row['cancel_requested']:
-                    return await gateway.show_existing_cancellation(call, row['id'])
                 return await gateway.show_status(call, row['id'])
             gateway = active(host)
             await gateway.topup(call, amount, state)

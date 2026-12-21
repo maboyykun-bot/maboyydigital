@@ -1,4 +1,4 @@
-"""KlikQRIS adapter: documented QRIS APIs, existing wallet and host checkout.
+"""Shared payment helpers and reconciliation of historical KlikQRIS invoices only.
 
 No session/cookies, no replay of create after an uncertain response. Webhooks
 match the transaction signature, then authenticate a fresh status API read.
@@ -32,13 +32,11 @@ from Crypto.Cipher import AES
 from PIL import Image
 from aiogram import F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
 from types import SimpleNamespace
-from otp_smscode import TEXT_MENU_ACTIONS
 
 LABEL = '⚡ QRIS Otomatis'
-ADAPTER_VERSION = '17.71'
+ADAPTER_VERSION = '17.73'
 METHOD = 'KLIKQRIS_AUTO'
 PREFIX = 'aqris:'
 MAX_AMOUNT = 10**12
@@ -242,32 +240,30 @@ class Client:
         else:prefix='/qrisv2' if mode=='my_pg' else '/qris'
         if action=='status':
             return prefix+'/status/'+(reference(self.config.merchant)+'/' if mode=='my_pg' else '')+reference(ref)
-        if action=='history' and mode!='gateway':raise GatewayError('CONFIG')
-        return prefix+'/'+action
+        raise GatewayError('CONFIG')
 
     @staticmethod
     def endpoint_label(path):
         if '/status/' in path:
             return 'GET '+path.split('/status/',1)[0]+'/status/'+('{id_merchant}/' if path.startswith('/qrisv2/') else '')+'{order_id}'
-        return ('POST ' if path.endswith('/create') else 'GET ')+path
+        return 'GET '+path
 
     async def request(self,verb,path,body=None,*,credential='current'):
         if self.config.error or not self.config.key or not self.config.merchant:raise GatewayError('CONFIG')
         # Revoked API keys remain useful for local decryption, never for HTTP.
         if credential!='current':raise GatewayError('CONFIG')
         if self.cooldown_until>time.time():raise GatewayError('RATE_LIMIT',retry_after=int(self.cooldown_until-time.time())+1)
-        if not re.fullmatch(r'/(?:sandbox/)?qris(?:v2)?/(?:create|history|status/[A-Za-z0-9_/-]+)',path):raise GatewayError('CONFIG')
-        write=verb=='POST'
+        if verb!='GET' or body is not None or not re.fullmatch(r'/(?:sandbox/)?qris(?:v2)?/status/[A-Za-z0-9_/-]+',path):
+            raise GatewayError('CONFIG')
         endpoint=self.endpoint_label(path)
         try:
             if self.session is None or self.session.closed:
                 self.session=aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.config.timeout),trust_env=True)
             headers={'x-api-key':self.config.key,'id_merchant':self.config.merchant,'Accept':'application/json'}
             options={'headers':headers,'allow_redirects':False}
-            if body is not None:options['json']=body
             async with self.session.request(verb,'https://klikqris.com/api'+path,**options) as response:
                 def problem(code,**details):
-                    return GatewayError(code,uncertain=write,http_status=response.status,endpoint=endpoint,credential=credential,**details)
+                    return GatewayError(code,uncertain=False,http_status=response.status,endpoint=endpoint,credential=credential,**details)
                 if response.status==429:
                     raw=response.headers.get('Retry-After','60')
                     try:delay=int(raw)
@@ -300,31 +296,16 @@ class Client:
                 if not isinstance(data.get('data'),dict):raise problem('SCHEMA')
                 return data['data']
         except aiohttp.ClientSSLError:
-            raise GatewayError('TLS',uncertain=write,endpoint=endpoint,credential=credential) from None
+            raise GatewayError('TLS',uncertain=False,endpoint=endpoint,credential=credential) from None
         except aiohttp.ClientConnectorDNSError:
-            raise GatewayError('DNS',uncertain=write,endpoint=endpoint,credential=credential) from None
+            raise GatewayError('DNS',uncertain=False,endpoint=endpoint,credential=credential) from None
         except asyncio.TimeoutError:
-            raise GatewayError('TIMEOUT',uncertain=write,endpoint=endpoint,credential=credential) from None
+            raise GatewayError('TIMEOUT',uncertain=False,endpoint=endpoint,credential=credential) from None
         except aiohttp.ClientError:
-            raise GatewayError('NETWORK',uncertain=write,endpoint=endpoint,credential=credential) from None
-
-    async def create(self,ref,amount,mode):
-        body={'order_id':reference(ref),'id_merchant':self.config.merchant,'amount':money(amount,positive=True),'keterangan':'Pembayaran Maboyy Digital'}
-        if mode=='gateway' and self.config.webhook_url:body['callback_url']=self.config.webhook_url
-        return await self.request('POST',self.path(mode,'create'),body)
+            raise GatewayError('NETWORK',uncertain=False,endpoint=endpoint,credential=credential) from None
 
     async def status(self,ref,mode):
         return await self.request('GET',self.path(mode,'status',ref))
-
-    async def history(self):
-        result=await self.request('GET',self.path('gateway','history'))
-        if not isinstance(result.get('data'),list):raise GatewayError('SCHEMA')
-        return result
-
-    async def connection_evidence(self):
-        """Read-only evidence: history 404 is a failed probe, never an empty history."""
-        await self.history()
-        return {'verified':True,'source':'history','http_status':200,'endpoint':self.endpoint_label(self.path('gateway','history'))}
 
     @staticmethod
     def image_valid(raw):
@@ -366,10 +347,6 @@ class Client:
 
     async def close(self):
         if self.session is not None and not self.session.closed:await self.session.close()
-
-
-class AutoQRISAdminState(StatesGroup):
-    merchant_reference=State()
 
 
 class Gateway:
@@ -433,115 +410,6 @@ class Gateway:
             return conn.execute('SELECT 1 FROM klikqris_settings WHERE key=?',('archived_'+ident,)).fetchone() is not None
         return bool(self.one('SELECT 1 FROM klikqris_settings WHERE key=?',('archived_'+ident,)))
 
-    def last_reset_result(self,conn=None):
-        for key in ('history_reset_completed','history_reset_plan'):
-            row=conn.execute('SELECT value FROM klikqris_settings WHERE key=?',(key,)).fetchone() if conn is not None else self.one('SELECT value FROM klikqris_settings WHERE key=?',(key,))
-            try:
-                value=json.loads(row['value']) if row else {}
-                result=value.get('result',value)
-                if isinstance(result,dict) and result.get('archived_at') and isinstance(result.get('count'),int):return result
-            except (ValueError,TypeError,AttributeError):pass
-        return {}
-
-    def reset_snapshot(self,conn):
-        cutoff=conn.execute('SELECT COALESCE(MAX(rowid),0) FROM klikqris_transactions').fetchone()[0]
-        rows=[dict(row) for row in conn.execute('''SELECT id,purpose,entity_id,user_id,state,fingerprint,
-            amount,total_amount,api_verified_at,verified_total,lease_until,delivery_until
-            FROM klikqris_transactions t WHERE NOT EXISTS(
-                SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||t.id) ORDER BY t.rowid''')]
-        digest=hashlib.sha256(encoded(rows).encode()).hexdigest()
-        return cutoff,rows,digest
-
-    def reset_check_idle(self,conn,rows):
-        now=time.time()
-        for row in rows:
-            if row['lease_until']>now:raise GatewayError('RESET_REQUEST_ACTIVE')
-            if row['delivery_until']>now:raise GatewayError('RESET_DELIVERY_ACTIVE')
-            if row['state']=='PAID_VERIFIED':raise GatewayError('RESET_PAYMENT_PENDING')
-            if row['state']=='REVIEW':raise GatewayError('RESET_PAYMENT_REVIEW')
-            if conn.execute('''SELECT 1 FROM payment_receipts WHERE lease_until>? AND user_id=?
-                AND ((source=? AND entity_id=?) OR (source='qris_review' AND entity_id=?))''',
-                (now,row['user_id'],row['purpose'],str(row['entity_id']),row['id'])).fetchone():raise GatewayError('RESET_RECEIPT_ACTIVE')
-
-    def record_reset_failure(self,exc,stage):
-        # This diagnosis must not replace create/connection evidence or contain
-        # exception text, transaction references, credentials or customer data.
-        detail={'stage':stage,'code':exc.code if isinstance(exc,GatewayError) else 'SQLITE',
-                'http_status':0,'checked_at':time.time(),
-                'correlation_id':getattr(exc,'correlation_id','') or secrets.token_hex(8)}
-        logging.warning('KlikQRIS stage=%s code=%s correlation_id=%s',stage,detail['code'],detail['correlation_id'])
-        try:
-            with self.connection(True) as conn:
-                conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',
-                    ('diagnostic_history_reset',encoded(detail),time.time()))
-        except sqlite3.Error:pass
-        return detail
-
-    def prepare_history_reset(self,actor):
-        self.require_owner(actor)
-        if not self.configured() or self.config.mode!='gateway':raise GatewayError('CONFIG')
-        if self.config.sandbox:raise GatewayError('SANDBOX')
-        with self.connection(True) as conn:
-            cutoff,rows,digest=self.reset_snapshot(conn)
-            self.reset_check_idle(conn,rows)
-            previous=self.last_reset_result(conn)
-            if previous:conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',('history_reset_completed',encoded(previous),time.time()))
-            plan={'token':secrets.token_hex(8),'actor':actor,'fingerprint':self.fingerprint(),
-                  'cutoff':cutoff,'digest':digest,'count':len(rows),
-                  'open':sum(row['state'] in {'NEW','REQUESTING','CREATE_UNKNOWN','PENDING','CANCELLED_LOCAL'} for row in rows),
-                  'expires_at':time.time()+600}
-            conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',('history_reset_plan',encoded(plan),time.time()))
-        return plan
-
-    def apply_history_reset(self,actor,token):
-        self.require_owner(actor)
-        with self.connection(True) as conn:
-            saved=conn.execute("SELECT value FROM klikqris_settings WHERE key='history_reset_plan'").fetchone()
-            try:plan=json.loads(saved['value']) if saved else {}
-            except (ValueError,TypeError):plan={}
-            if (not isinstance(token,str) or not re.fullmatch(r'[0-9a-f]{16}',token) or plan.get('token')!=token
-                    or plan.get('actor')!=actor or plan.get('fingerprint')!=self.fingerprint()):raise GatewayError('RESET_CHANGED')
-            if plan.get('result') is not None:return plan['result']
-            if plan.get('expires_at',0)<=time.time():raise GatewayError('RESET_CHANGED')
-            cutoff,rows,digest=self.reset_snapshot(conn)
-            if cutoff!=plan['cutoff'] or digest!=plan['digest']:raise GatewayError('RESET_CHANGED')
-            self.reset_check_idle(conn,rows)
-            now=time.time();stamp=datetime.now().isoformat(timespec='seconds')
-            for row in rows:
-                table='topups' if row['purpose']=='topup' else 'orders'
-                native=conn.execute('SELECT * FROM '+table+' WHERE id=? AND user_id=? AND payment_method=?',
-                                    (row['entity_id'],row['user_id'],METHOD)).fetchone()
-                if native:
-                    paid=native['status']=='completed' if row['purpose']=='topup' else native['payment_status']=='paid'
-                    if native['status']=='processing':raise GatewayError('RESET_NATIVE_PROCESSING')
-                    if paid and row['state'] not in {'SETTLED','SETTLED_BALANCE'}:raise GatewayError('RESET_NATIVE_PAID')
-                    if not paid:
-                        if row['purpose']=='order':
-                            self.host.release_order_reservation(conn,native)
-                            conn.execute("UPDATE orders SET status='cancelled',payment_status='cancelled',reserved_until='' WHERE id=? AND status NOT IN ('cancelled','expired','completed')",
-                                         (row['entity_id'],))
-                        else:
-                            credited=conn.execute("SELECT 1 FROM wallet_ledger WHERE user_id=? AND type='TOPUP' AND reference=?",(row['user_id'],self.host.topup_invoice(row['entity_id']))).fetchone()
-                            if credited:raise GatewayError('RESET_LEDGER_EXISTS')
-                            conn.execute("UPDATE topups SET status='cancelled',updated_at=? WHERE id=? AND status='pending'",(stamp,row['entity_id']))
-                conn.execute('INSERT INTO klikqris_settings VALUES(?,?,?)',('archived_'+row['id'],encoded({
-                    'reset':token,'actor':actor,'archived_at':now,'previous_state':row['state'],'provider_cancelled':False}),now))
-                conn.execute('''UPDATE klikqris_transactions SET qr_image=NULL,
-                    state=CASE WHEN state IN ('NEW','REQUESTING','CREATE_UNKNOWN','PENDING') THEN 'CANCELLED_LOCAL' ELSE state END
-                    WHERE id=?''',(row['id'],))
-                conn.execute("UPDATE klikqris_payment_messages SET kind='RESET',next_retry_at=0 WHERE transaction_id=? AND kind='QR'",(row['id'],))
-                for prefix in ('status_diagnostic_','status_account_'):
-                    conn.execute('DELETE FROM klikqris_settings WHERE key=?',(prefix+row['id'],))
-            conn.execute("DELETE FROM klikqris_settings WHERE key IN ('account_fingerprint','verified_gateway','verified_my_pg','connection_gateway','connection_my_pg','invoice_gateway','invoice_my_pg','checkout_diagnostic','diagnostic_image','diagnostic_telegram','diagnostic_history_reset')")
-            for key,value in [('enabled',False),('mode','gateway')]:
-                conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',(key,encoded(value),now))
-            result={'count':len(rows),'open':plan['open'],'archived_at':now}
-            conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',('history_reset_completed',encoded(result),now))
-            plan['result']=result
-            conn.execute("UPDATE klikqris_settings SET value=?,updated_at=? WHERE key='history_reset_plan'",(encoded(plan),now))
-            self.audit(conn,actor,'history_reset',detail=encoded({'count':len(rows),'open':plan['open'],'reset':token}))
-        return result
-
     async def cleanup_reset_messages(self,bot):
         if bot is None:return
         with self.connection() as conn:
@@ -564,22 +432,6 @@ class Gateway:
             with self.connection(True) as conn:
                 conn.execute("UPDATE klikqris_payment_messages SET kind=?,attempts=attempts+1,next_retry_at=? WHERE transaction_id=? AND message_id=? AND kind='RESET'",
                     ('REMOVED' if deleted else 'RESET',0 if deleted else time.time()+delay,message['transaction_id'],message['message_id']))
-
-    def rebind_unsent_draft(self,ident):
-        # NEW is committed before the request lease. No row that has crossed
-        # REQUESTING (including CREATE_UNKNOWN) can take this no-network path.
-        if not self.ready():raise GatewayError('NOT_READY')
-        with self.connection(True) as conn:
-            row=dict(conn.execute('SELECT * FROM klikqris_transactions WHERE id=?',(ident,)).fetchone())
-            if self.history_archived(ident,conn):return False
-            if (row['state']!='NEW' or any(row[key] for key in
-                    ('signature','qr_image','total_amount','provider_status','expires_at',
-                     'api_verified_at','verified_total','lease_owner','lease_until'))):return False
-            conn.execute('''UPDATE klikqris_transactions SET fingerprint=?,mode=?,sandbox=0,error=''
-                WHERE id=? AND state='NEW' AND fingerprint=?''',
-                (self.fingerprint(),self.settings()['mode'],ident,row['fingerprint']))
-            self.audit(conn,0,'draft_account_updated',ident,'before_create')
-        return True
 
     @staticmethod
     def status_error_context(exc,row,credential):
@@ -632,81 +484,12 @@ class Gateway:
             current=self.transaction_after(conn,row['id'])
         return current,data,credential
 
-    async def resume(self,ident):
-        row=self.transaction(ident)
-        if self.history_archived(ident):return row
-        try:
-            if (row['fingerprint']!=self.fingerprint() or row['sandbox'] or
-                    (row['state']=='NEW' and row['mode']!=self.settings()['mode'])):
-                if self.rebind_unsent_draft(ident):return await self.issue(ident)
-                return await self.refresh(ident)
-            return await self.issue(ident)
-        except GatewayError as exc:
-            if exc.code=='NOT_FOUND' or (exc.code=='ENDPOINT_NOT_FOUND' and exc.http_status==404):
-                self.record_checkout_failure(exc)
-                return self.transaction(ident)  # Keep uncertainty; never POST a replacement.
-            raise
-
-    def record_checkout_ready(self,row):
-        if row['state']!='PENDING' or not row['qr_image'] or row['fingerprint']!=self.fingerprint():return
-        try:
-            with self.connection(True) as conn:
-                saved=conn.execute("SELECT value FROM klikqris_settings WHERE key='checkout_diagnostic'").fetchone()
-                try:detail=json.loads(saved['value']) if saved else {}
-                except (ValueError,TypeError):return
-                if detail.get('transaction_id')==row['id'] and not detail.get('resolved_at'):
-                    detail['resolved_at']=time.time()
-                    conn.execute('UPDATE klikqris_settings SET value=?,updated_at=? WHERE key=?',
-                                 (encoded(detail),time.time(),'checkout_diagnostic'))
-        except sqlite3.Error:pass
-
-    def settings(self):
-        defaults={'enabled':self.config.enabled,'mode':self.config.mode}
-        for key in defaults:
-            row=self.one('SELECT value FROM klikqris_settings WHERE key=?',(key,))
-            if row:
-                try:defaults[key]=json.loads(row['value'])
-                except (ValueError,TypeError):defaults[key]=False if key=='enabled' else 'gateway'
-        # An explicit runtime mode is the deployment contract; stale DB mode
-        # must not route a gateway deployment to MY PG. DB still owns enabled.
-        if 'KLIKQRIS_MODE' in os.environ:defaults['mode']=self.config.mode
-        return defaults
-
-    def configured(self):
-        return not self.config.error and bool(self.config.key and self.config.merchant)
-
-    def connection_proof(self,mode):
-        row=self.one('SELECT value FROM klikqris_settings WHERE key=?',('verified_'+mode,))
-        try:
-            proof=json.loads(row['value']) if row else {}
-            if not isinstance(proof,dict) or proof.get('fingerprint')!=self.fingerprint():return {}
-            if mode=='gateway' and (proof.get('source')=='status_auth_probe' or proof.get('error')=='CONNECTION_UNVERIFIED'):
-                return {'fingerprint':self.fingerprint(),'verified':False,'source':'awaiting_first_invoice',
-                        'checked_at':0,'history_http_status':proof.get('history_http_status',0)}
-            return proof
-        except (ValueError,TypeError):return {}
-
-    def verified(self,mode):
-        return self.configured() and self.connection_proof(mode).get('verified') is True
-
-    def account_authorized(self):
-        row=self.one('SELECT value FROM klikqris_settings WHERE key=?',('account_fingerprint',))
-        try:
-            if row:return json.loads(row['value'])==self.fingerprint()
-            legacy=self.one('SELECT value FROM klikqris_settings WHERE key=?',('verified_gateway',))
-            proof=json.loads(legacy['value']) if legacy else {}
-            bound=proof.get('fingerprint') if isinstance(proof,dict) else None
-            return not bound or bound==self.fingerprint()
-        except (ValueError,TypeError):return False
-
     def ready(self):
-        """Permission to create an invoice; payment authorization is separate."""
-        try:
-            settings=self.settings()
-            return (self.configured() and not self.config.sandbox and settings['enabled'] is True
-                    and settings['mode'] in {'gateway','my_pg'}
-                    and (self.account_authorized() if settings['mode']=='gateway' else self.verified('my_pg')))
-        except sqlite3.Error:return False
+        # Never allow an old database setting or callback to create a charge.
+        return False
+
+    def has_history(self):
+        return bool(self.one('SELECT 1 FROM klikqris_transactions LIMIT 1'))
 
     def invoice_evidence(self,mode,conn=None):
         saved=conn.execute('SELECT value FROM klikqris_settings WHERE key=?',('invoice_'+mode,)).fetchone() if conn is not None else self.one('SELECT value FROM klikqris_settings WHERE key=?',('invoice_'+mode,))
@@ -714,15 +497,6 @@ class Gateway:
             proof=json.loads(saved['value']) if saved else {}
             return proof if isinstance(proof,dict) and proof.get('fingerprint')==self.fingerprint() else {}
         except (ValueError,TypeError):return {}
-
-    def invoice_creation_health(self,mode):
-        proof=self.invoice_evidence(mode)
-        if proof.get('resolved_at'):
-            return True,'Invoice yang sama dipastikan melalui rekonsiliasi GET HTTP 200; create baru belum diuji.'
-        if proof.get('error'):
-            return False,'Gagal ('+str(proof['error'])+') • HTTP '+str(proof.get('http_status') or '-')+'; hasil invoice perlu dipastikan.'
-        if proof.get('verified') is True and proof.get('source')=='invoice_created':return True,'Create terakhir berhasil melalui POST HTTP 200.'
-        return False,'Belum ada bukti create dengan key aktif; tidak membuat invoice uji.'
 
     def resolve_invoice_evidence(self,conn,row):
         proof=self.invoice_evidence(row['mode'],conn)
@@ -776,70 +550,6 @@ class Gateway:
 
     def audit(self,conn,actor,action,tx='',detail=''):
         conn.execute('INSERT INTO klikqris_audit(actor,action,transaction_id,detail,created_at) VALUES(?,?,?,?,?)',(actor,action,tx,detail,time.time()))
-
-    async def check_connection(self,actor,*,my_pg_reference=None):
-        self.require_owner(actor)
-        mode=self.settings()['mode'] if my_pg_reference is None else 'my_pg'
-        try:
-            if not self.configured():raise GatewayError('CONFIG')
-            if mode=='gateway':
-                previous=self.fingerprint(self.config.previous_key) if self.config.previous_key else self.fingerprint()
-                actual=self.one('''SELECT * FROM klikqris_transactions WHERE mode='gateway' AND sandbox=0
-                    AND fingerprint IN (?,?) AND signature IS NOT NULL AND NOT EXISTS(
-                        SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||klikqris_transactions.id)
-                    ORDER BY (fingerprint=?) DESC,created_at DESC LIMIT 1''',
-                    (self.fingerprint(),previous,self.fingerprint()))
-                if actual:
-                    data,credential=await self.read_status(actual)
-                    self.validate(actual,data)
-                    evidence={'verified':True,'source':'existing_gateway_order','http_status':200,
-                              'endpoint':self.api.endpoint_label(self.api.path('gateway','status',actual['reference']))}
-                else:evidence=await self.api.connection_evidence()
-            else:
-                if not my_pg_reference:raise GatewayError('NOT_READY')
-                data=await self.api.status(reference(my_pg_reference),'my_pg')
-                if data.get('order_id')!=my_pg_reference or str(data.get('status','')).upper() not in {'PENDING','PAID','SUCCESS','EXPIRED'}:
-                    raise GatewayError('SCHEMA')
-                money(data.get('total_amount'),positive=True)
-                evidence={'verified':True,'source':'existing_my_pg_order','http_status':200,
-                          'endpoint':self.api.endpoint_label(self.api.path('my_pg','status',my_pg_reference))}
-        except GatewayError as exc:
-            with self.connection(True) as conn:
-                self.save_api_evidence(conn,mode,verified=False,source='connection_error',actor=actor,error=exc.code,
-                                       http_status=exc.http_status,endpoint=exc.endpoint,history_http_status=exc.history_http_status,correlation_id=exc.correlation_id)
-                self.audit(conn,actor,'connection_failed',detail=encoded({'mode':mode,'code':exc.code}))
-            raise
-        with self.connection(True) as conn:
-            self.save_api_evidence(conn,mode,actor=actor,**evidence)
-            self.audit(conn,actor,'connection',detail=mode)
-        return mode
-
-    async def activate(self,actor):
-        self.require_owner(actor)
-        if not self.configured():raise GatewayError('CONFIG')
-        if self.config.sandbox:raise GatewayError('SANDBOX')
-        self.change(actor,'enabled',True)
-
-    def change(self,actor,key,value):
-        self.require_owner(actor)
-        if key=='enabled':
-            if type(value) is not bool:raise GatewayError('INPUT')
-            if value and (not self.configured() or self.config.sandbox):raise GatewayError('NOT_READY')
-            if value and self.settings()['mode']=='my_pg' and not self.verified('my_pg'):raise GatewayError('NOT_READY')
-        elif key=='mode':
-            if value not in {'gateway','my_pg'}:raise GatewayError('INPUT')
-            if 'KLIKQRIS_MODE' in os.environ and value!=self.config.mode:raise GatewayError('CONFIG')
-        else:raise GatewayError('INPUT')
-        with self.connection(True) as conn:
-            if key=='mode':
-                conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',('enabled',encoded(False),time.time()))
-            if key=='enabled' and value:
-                conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',
-                             ('account_fingerprint',encoded(self.fingerprint()),time.time()))
-            if key=='enabled' and value and self.settings()['mode']=='gateway' and not self.verified('gateway'):
-                self.save_api_evidence(conn,'gateway',verified=False,source='awaiting_first_invoice',actor=actor,checked_at=0)
-            conn.execute('INSERT OR REPLACE INTO klikqris_settings VALUES(?,?,?)',(key,encoded(value),time.time()))
-            self.audit(conn,actor,'setting',detail=encoded({key:value}))
 
     def transaction(self,ident,user=None,*,admin=False):
         row=self.one('SELECT * FROM klikqris_transactions WHERE id=?',(ident,))
@@ -1082,18 +792,6 @@ class Gateway:
                     and row['fingerprint']==self.fingerprint() and row['api_verified_at']>0
                     and row['total_amount']==row['verified_total'] and row['provider_status'] in {'PAID','SUCCESS'})
 
-    def reserve(self,conn,purpose,entity_id,user,amount):
-        if not self.ready():raise GatewayError('NOT_READY')
-        existing=conn.execute('SELECT * FROM klikqris_transactions WHERE purpose=? AND entity_id=?',(purpose,entity_id)).fetchone()
-        if existing:return dict(existing)
-        ident=secrets.token_hex(10)
-        ref='AQ-'+purpose[0].upper()+'-'+str(entity_id)+'-'+secrets.token_hex(8)
-        conn.execute('''INSERT INTO klikqris_transactions
-            (id,purpose,entity_id,user_id,reference,mode,sandbox,fingerprint,amount,state,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,'NEW',?)''',
-            (ident,purpose,entity_id,user,ref,self.settings()['mode'],int(self.config.sandbox),self.fingerprint(),money(amount,positive=True),time.time()))
-        return dict(conn.execute('SELECT * FROM klikqris_transactions WHERE id=?',(ident,)).fetchone())
-
     def validate(self,row,data,*,create=False):
         if not isinstance(data,dict) or data.get('order_id')!=row['reference']:raise GatewayError('MISMATCH',uncertain=create)
         if 'id_merchant' in data and str(data['id_merchant'])!=self.config.merchant:raise GatewayError('MISMATCH',uncertain=create)
@@ -1125,57 +823,6 @@ class Gateway:
                 WHERE id=? AND user_id=? AND payment_method=? AND payment_status!='paid' ''',
                 (total,row['reference'],deadline,row['entity_id'],row['user_id'],METHOD))
 
-    async def issue(self,ident):
-        row=self.transaction(ident)
-        if self.history_archived(ident):return row
-        if row['fingerprint']!=self.fingerprint() or row['sandbox'] or self.config.sandbox:raise GatewayError('ACCOUNT_CHANGED')
-        token=secrets.token_hex(12)
-        with self.connection(True) as conn:
-            changed=conn.execute("UPDATE klikqris_transactions SET state='REQUESTING',lease_owner=?,lease_until=? WHERE id=? AND state='NEW' AND fingerprint=? AND mode=? AND sandbox=? AND NOT EXISTS(SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||klikqris_transactions.id)",
-                                 (token,time.time()+self.config.timeout+30,ident,row['fingerprint'],row['mode'],row['sandbox'])).rowcount
-        if not changed:return self.transaction(ident)
-        try:
-            data=await self.api.create(row['reference'],row['amount'],row['mode'])
-            total,status,until=self.validate(row,data,create=True)
-            with self.connection(True) as conn:
-                changed=conn.execute('''UPDATE klikqris_transactions SET total_amount=?,signature=?,
-                    state=CASE WHEN state='CANCELLED_LOCAL' THEN state ELSE 'PENDING' END,provider_status=?,
-                    expires_at=?,next_poll_at=?,error='',lease_owner=NULL,lease_until=0 WHERE id=? AND lease_owner=? AND fingerprint=?
-                    AND NOT EXISTS(SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||klikqris_transactions.id)''',
-                    (total,self.crypt(data['signature'].encode()),status,until,time.time()+self.config.poll_seconds,ident,token,row['fingerprint'])).rowcount
-                if not changed:return self.transaction_after(conn,ident)
-                self.save_invoice(conn,row,total,until)
-                self.save_api_evidence(conn,row['mode'],verified=True,source='invoice_created',http_status=200,
-                                       endpoint=self.api.endpoint_label(self.api.path(row['mode'],'create')),transaction_id=ident)
-            try:
-                image=await self.api.image(data)
-                with self.connection(True) as conn:
-                    conn.execute("UPDATE klikqris_transactions SET qr_image=? WHERE id=? AND fingerprint=? AND state='PENDING'",(self.crypt(image),ident,row['fingerprint']))
-            except (GatewayError,ValueError) as exc:
-                with self.connection(True) as conn:
-                    if self.history_archived(ident,conn):return self.transaction_after(conn,ident)
-                    conn.execute("UPDATE klikqris_transactions SET error='IMAGE' WHERE id=?",(ident,))
-                    self.save_stage_diagnostic(conn,'image','IMAGE',exc)
-            # A create response alone never credits money, even if it says paid.
-            if status!='PENDING':return await self.refresh(ident)
-        except asyncio.CancelledError:
-            with self.connection(True) as conn:
-                conn.execute("UPDATE klikqris_transactions SET state='CREATE_UNKNOWN',lease_owner=NULL,lease_until=0 WHERE id=? AND state='REQUESTING'",(ident,))
-            raise
-        except Exception as exc:
-            code=exc.code if isinstance(exc,GatewayError) else 'SQLITE' if isinstance(exc,sqlite3.Error) else 'INTERNAL'
-            with self.connection(True) as conn:
-                if self.history_archived(ident,conn):return self.transaction_after(conn,ident)
-                conn.execute("""UPDATE klikqris_transactions SET state='CREATE_UNKNOWN',error=?,next_poll_at=?,
-                    lease_owner=NULL,lease_until=0 WHERE id=? AND state='REQUESTING'""",
-                    (code,time.time()+max(self.config.poll_seconds,getattr(exc,'retry_after',0)),ident))
-                if isinstance(exc,GatewayError):
-                    self.save_api_evidence(conn,row['mode'],verified=False,source='invoice_create_error',error=exc.code,
-                                           http_status=exc.http_status,endpoint=exc.endpoint or self.api.endpoint_label(self.api.path(row['mode'],'create')),correlation_id=exc.correlation_id,transaction_id=ident)
-                else:
-                    self.save_api_evidence(conn,row['mode'],verified=False,source='invoice_create_error',error=code,transaction_id=ident)
-        return self.transaction(ident)
-
     def notice(self,conn,row,event):
         conn.execute('''INSERT OR IGNORE INTO klikqris_notifications
             (id,transaction_id,event,status) VALUES(?,?,?,'PENDING')''',(row['id']+':'+event,row['id'],event))
@@ -1183,7 +830,7 @@ class Gateway:
     async def refresh(self,ident,*,settle_payment=True):
         row=self.transaction(ident)
         if self.history_archived(ident):return row
-        if row['state'] in FINAL:return row
+        if row['state']=='NEW' or row['state'] in FINAL:return row
         if row['state']=='REQUESTING' and row['lease_until']>time.time():return row
         recovered=None;credential='current'
         try:
@@ -1385,13 +1032,12 @@ class Gateway:
             with self.connection(True) as conn:
                 conn.execute("UPDATE klikqris_transactions SET state='CREATE_UNKNOWN',lease_owner=NULL,lease_until=0 WHERE state='REQUESTING' AND lease_until<=?",(now,))
                 rows=[dict(row) for row in conn.execute('''SELECT * FROM klikqris_transactions WHERE
-                    state IN ('NEW','CREATE_UNKNOWN','PENDING','PAID_VERIFIED','CANCELLED_LOCAL') AND next_poll_at<=?
+                    state IN ('CREATE_UNKNOWN','PENDING','PAID_VERIFIED','CANCELLED_LOCAL') AND next_poll_at<=?
                     AND NOT EXISTS(SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||klikqris_transactions.id)
                     ORDER BY next_poll_at LIMIT 20''',(1e20 if force else now,))]
             async def process(row):
                 try:
-                    if row['state']=='NEW':await self.issue(row['id'])
-                    else:await self.refresh(row['id'],settle_payment=False)
+                    await self.refresh(row['id'],settle_payment=False)
                     if self.transaction(row['id'])['state']=='PAID_VERIFIED':
                         self.host.automatic_qris.start_settlement(self,row['id'])
                     await self.deliver_pending_order_qr(row['id'])
@@ -1433,7 +1079,7 @@ class Gateway:
             try:
                 await self.bot.send_message(row['user_id'],text)
                 if job['event']=='REVIEW' and self.host.ADMIN_ID:
-                    await self.bot.send_message(self.host.ADMIN_ID,'KlikQRIS: pembayaran membutuhkan rekonsiliasi. Buka QRIS Otomatis → Transaksi Pending.',reply_markup=self.owner_keyboard([[('📋 Periksa','detail',row['id'])]]))
+                    await self.bot.send_message(self.host.ADMIN_ID,'Pembayaran lama membutuhkan rekonsiliasi. Tekan Periksa untuk membuka detailnya.',reply_markup=self.owner_keyboard([[('📋 Periksa','detail',row['id'])]]))
             except asyncio.CancelledError:raise
             except Exception:
                 with self.connection(True) as conn:
@@ -1478,106 +1124,6 @@ class Gateway:
         await self.host.automatic_qris.close_settlements(self)
         await self.api.close()
 
-    async def buyer_guard(self,call):
-        if not call.message or str(call.message.chat.type)!='private' or call.message.chat.id!=call.from_user.id:
-            raise GatewayError('FORBIDDEN')
-        if self.host.security_blocked(call.from_user.id):raise GatewayError('FORBIDDEN')
-        if not self.host.is_owner(call.from_user.id) and (self.host.safe_mode_enabled() or self.host.maintenance_enabled()):raise GatewayError('NOT_READY')
-        if not await self.host.is_channel_member(call.bot,call.from_user.id):raise GatewayError('FORBIDDEN')
-        if not self.ready():raise GatewayError('NOT_READY')
-        ok,_=self.host.persistent_rate_limit(call.from_user.id,'autoqris_create',limit=5,window_seconds=60)
-        if not ok:raise GatewayError('RATE_LIMIT')
-        self.bot=call.bot
-
-    async def topup(self,call,amount,state=None):
-        await self.buyer_guard(call)
-        amount=money(amount,positive=True)
-        if amount<self.host.get_min_topup():raise GatewayError('INPUT')
-        async with self.host.purchase_lock(call.from_user.id):
-            with self.connection(True) as conn:
-                row=conn.execute('''SELECT t.* FROM klikqris_transactions t JOIN topups n ON n.id=t.entity_id
-                    WHERE t.purpose='topup' AND t.user_id=? AND t.amount=? AND (n.status='pending' OR t.state IN ('REQUESTING','CREATE_UNKNOWN','CANCELLED_LOCAL'))
-                    AND t.state IN ('NEW','REQUESTING','CREATE_UNKNOWN','PENDING','PAID_VERIFIED','CANCELLED_LOCAL')
-                    AND NOT EXISTS(SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||t.id)
-                    ORDER BY t.created_at DESC LIMIT 1''',
-                    (call.from_user.id,amount)).fetchone()
-                if row:tx=dict(row)
-                else:
-                    stamp=datetime.now().isoformat(timespec='seconds')
-                    ident=conn.execute('''INSERT INTO topups(user_id,username,amount,unique_code,payment_total,
-                        payment_method,status,created_at,updated_at,expires_at) VALUES(?,?,?,0,?,?,'pending',?,?,'')''',
-                        (call.from_user.id,call.from_user.username or '',amount,amount,METHOD,stamp,stamp)).lastrowid
-                    tx=self.reserve(conn,'topup',ident,call.from_user.id,amount)
-            resumed=await self.resume(tx['id'])
-            self.record_checkout_ready(resumed)
-            if state is not None:await state.clear()
-            await self.show_payment(call,tx['id'])
-
-    async def checkout(self,call,bot,state,variant_id,qty,*,request_id=None):
-        await self.buyer_guard(call)
-        qty=money(qty,positive=True)
-        data=await state.get_data()
-        note=self.host.get_checkout_note_from_state(data)
-        with self.connection() as conn:
-            family_product=conn.execute('SELECT p.* FROM products p JOIN product_variants v ON v.product_id=p.id WHERE v.id=?',(variant_id,)).fetchone()
-        if self.host.product_is_famhead(family_product) and (
-            int(data.get('checkout_variant_id',0) or 0)!=variant_id
-            or not self.host.valid_family_gmail(data.get('family_gmail',''))
-        ):
-            # Keep the existing family checkout wizard; no invoice/stock hold
-            # is created until its required account data has been collected.
-            await self.host.require_family_checkout_gmail(call,state,family_product,variant_id,qty,data)
-            return
-        lookup_sql='''SELECT t.* FROM klikqris_transactions t JOIN orders o ON o.id=t.entity_id
-            WHERE t.purpose='order' AND t.user_id=? AND o.variant_id=? AND o.qty=?
-            AND (o.status='pending' OR t.state IN ('REQUESTING','CREATE_UNKNOWN','CANCELLED_LOCAL'))
-            AND o.payment_status!='paid' AND t.state IN ('NEW','REQUESTING','CREATE_UNKNOWN','PENDING','PAID_VERIFIED','CANCELLED_LOCAL')
-            AND NOT EXISTS(SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||t.id)
-            ORDER BY t.created_at DESC LIMIT 1'''
-        lookup_args=(call.from_user.id,variant_id,qty)
-        async with self.host.purchase_lock(call.from_user.id):
-            existing=(self.host.automatic_qris.checkout_request_row(self.host,'klikqris',call.from_user.id,variant_id,qty,request_id)
-                      if request_id is not None else self.one(lookup_sql,lookup_args))
-            if not existing:
-                # The guard can write security events; keep it outside BEGIN
-                # IMMEDIATE and apply it only when creating a new native order.
-                allowed,_=self.host.anti_abuse_checkout(call.from_user.id,METHOD)
-                if not allowed:raise GatewayError('LIMIT')
-            with self.connection(True) as conn:
-                row=(self.host.automatic_qris.checkout_request_row(self.host,'klikqris',call.from_user.id,variant_id,qty,request_id,conn=conn)
-                     if request_id is not None else conn.execute(lookup_sql,lookup_args).fetchone())
-                if row:tx=dict(row)
-                else:
-                    variant=conn.execute('SELECT * FROM product_variants WHERE id=?',(variant_id,)).fetchone()
-                    product=conn.execute('SELECT * FROM products WHERE id=?',(variant['product_id'],)).fetchone() if variant else None
-                    if not variant or not product or not variant['active'] or not self.host.product_is_available(product) or self.host.available_stock(variant)<qty:
-                        raise GatewayError('STOCK')
-                    if self.host.variant_is_sharing(variant) and qty!=1:raise GatewayError('INPUT')
-                    if self.host.product_is_famhead(product) and (int(data.get('checkout_variant_id',0) or 0)!=variant_id or not self.host.valid_family_gmail(data.get('family_gmail',''))):
-                        raise GatewayError('FAMILY_GMAIL')
-                    unit=self.host.effective_unit_price(variant,qty)
-                    subtotal=unit*qty
-                    voucher,discount=self.host.checkout_discount_from_state(data,call.from_user.id,product['id'],variant_id,subtotal,conn=conn)
-                    if subtotal-discount<=0:
-                        raise self.host.VoucherCheckoutError('Voucher menutup seluruh tagihan. Selesaikan dengan saldo bot tanpa potongan saldo.',wallet_only=True)
-                    amount=money(subtotal-discount,positive=True)
-                    if not self.host.reserve_stock_for_order(conn,variant_id,qty):raise GatewayError('STOCK')
-                    ident=conn.execute('''INSERT INTO orders(user_id,username,product_id,variant_id,qty,unit_price,total,
-                        status,payment_method,payment_status,note,unique_code,payment_total,stock_reserved,reserved_until,created_at,
-                        voucher_code,discount_amount) VALUES(?,?,?,?,?,?,?,'pending',?,'unpaid',?,0,?,1,'',?,?,?)''',
-                        (call.from_user.id,call.from_user.username or '',product['id'],variant_id,qty,unit,subtotal,METHOD,note,amount,
-                         datetime.now().isoformat(timespec='seconds'),voucher,discount)).lastrowid
-                    tx=self.reserve(conn,'order',ident,call.from_user.id,amount)
-                    if request_id is not None:
-                        self.host.automatic_qris.save_checkout_request(self.host,'klikqris',conn,call.from_user.id,
-                            variant_id,qty,request_id,tx['id'])
-            if tx['state']=='NEW':
-                await self.host.safe_edit_or_answer(call,self.status_text(tx),reply_markup=self.user_keyboard(tx),parse_mode='HTML')
-            resumed=await self.resume(tx['id'])
-            self.record_checkout_ready(resumed)
-            await state.clear()
-            await self.show_payment(call,tx['id'])
-
     def user_keyboard(self,row):
         rows=[] if row['purpose']=='order' else [[InlineKeyboardButton(text='🔄 Cek Status',callback_data=PREFIX+'u:check:'+row['id'])]]
         if row['state'] in {'NEW','REQUESTING','CREATE_UNKNOWN','PENDING'}:
@@ -1587,7 +1133,7 @@ class Gateway:
 
     def status_text(self,row):
         invoice=self.host.topup_invoice(row['entity_id']) if row['purpose']=='topup' else self.host.invoice(row['entity_id'])
-        status={'NEW':'Menyiapkan pembayaran','REQUESTING':'Menyiapkan pembayaran','CREATE_UNKNOWN':'Menunggu kepastian invoice',
+        status={'NEW':'Draf lama belum ditagihkan. Batalkan untuk membuat invoice baru melalui PayinAja.','REQUESTING':'Menyiapkan pembayaran','CREATE_UNKNOWN':'Menunggu kepastian invoice',
                 'PENDING':'Menunggu pembayaran','PAID_VERIFIED':'Pembayaran diterima; sedang diproses',
                 'SETTLED':'Pembayaran berhasil','SETTLED_BALANCE':'Pembayaran masuk ke saldo',
                 'EXPIRED':'Kedaluwarsa','FAILED':'Pembayaran tidak berhasil','REVIEW':'Pembayaran sedang diperiksa owner',
@@ -1772,114 +1318,15 @@ class Gateway:
             ok,_=await self.host.cancel_pending_order(row['entity_id'],call.bot)
         if ok:
             with self.connection(True) as conn:
-                conn.execute("UPDATE klikqris_transactions SET state='CANCELLED_LOCAL' WHERE id=? AND state IN ('NEW','REQUESTING','CREATE_UNKNOWN','PENDING')",(ident,))
+                # An unsubmitted draft has no remote invoice to poll after cancellation.
+                conn.execute("""UPDATE klikqris_transactions
+                    SET state=CASE WHEN state='NEW' THEN 'FAILED' ELSE 'CANCELLED_LOCAL' END
+                    WHERE id=? AND state IN ('NEW','REQUESTING','CREATE_UNKNOWN','PENDING')""",(ident,))
             await self.host.render_cancelled_payment_message(call,LABEL+'\nInvoice dibatalkan di bot. Jangan bayar QRIS ini. Pembayaran yang terlanjur masuk akan diperiksa owner.',self.user_keyboard(self.transaction(ident)))
         else:await self.show_status(call,ident)
 
     def owner_keyboard(self,rows):
         return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=label,callback_data=PREFIX+'a:'+action+(':'+str(value) if value is not None else '')) for label,action,value in line] for line in rows])
-
-    async def owner_panel(self,call,*,note=''):
-        self.require_owner(call.from_user.id)
-        settings=self.settings()
-        proof=self.connection_proof(settings['mode'])
-        stamp=proof.get('checked_at',0)
-        if not isinstance(stamp,(int,float)) or not 0<stamp<253402300800:stamp=0
-        verified=self.verified(settings['mode'])
-        ready=self.ready()
-        invoice=self.invoice_evidence(settings['mode'])
-        _,create_status=self.invoice_creation_health(settings['mode'])
-        create_failed=bool(invoice.get('error') and not invoice.get('resolved_at'))
-        upstream_failure=invoice if create_failed else proof
-        upstream_unavailable=(upstream_failure.get('error') in {'NETWORK','UPSTREAM'} and int(upstream_failure.get('http_status') or 0)>=500)
-        api_status='Terakhir terverifikasi' if verified else (
-            ('Gagal membuat QRIS (' if proof.get('source')=='invoice_create_error' else 'Pemeriksaan gagal (')+str(proof['error'])+')'
-            if proof.get('error') else 'Belum terverifikasi')
-        if upstream_unavailable:
-            api_status='Layanan API mengembalikan HTTP '+str(upstream_failure['http_status'])+'; pembuatan QRIS belum dapat dipastikan'
-        problems=self.config.problems()
-        webhook=self.config.webhook_url if not any('KLIKQRIS_WEBHOOK_URL' in issue for issue in self.config.issues) else 'Perlu diperbaiki di environment hosting.'
-        text=('👑 <b>PENGATURAN QRIS OTOMATIS</b>\n\nProvider: KlikQRIS\n'
-              f"Versi bot: {html.escape(str(self.host.BOT_VERSION))} • Gateway: {ADAPTER_VERSION}\n"
-              f"Mode: {'MY PG' if settings['mode']=='my_pg' else 'Gateway biasa'}\n"
-              f"Izin membuat invoice: {'AKTIF' if ready else 'NONAKTIF / belum siap'}\n"
-              f"Status API: {html.escape(api_status)}\n"
-              f"Status pembuatan invoice: {html.escape(create_status)}\n"
-              f"Diperiksa: {self.host.payment_receipts.format_wib(stamp,compact=True) if stamp else '-'}\n"
-              f"API Key: {'Terisi' if self.config.key else 'Belum diisi'} • Merchant ID: {'Terisi' if self.config.merchant else 'Belum diisi'}\n"
-              'Terisi hanya menunjukkan keberadaan nilai, bukan autentikasi berhasil.\n'
-              f"Konfigurasi: {'Tersedia' if self.configured() else 'Perlu diperbaiki'}\n"
-              f"Sandbox: {'ON; saldo/produk nyata diblokir' if self.config.sandbox else 'OFF'}\n\n"
-              'Webhook: '+html.escape(webhook or 'Atur URL webhook pada dashboard; polling tetap tersedia.')+'\n')
-        text+='Database: '+html.escape(str(self.host.DB_PATH))+'\n'
-        reset=self.last_reset_result()
-        text+=('Reset tersimpan: '+self.host.payment_receipts.format_wib(reset['archived_at'],compact=True)+' • '+str(reset['count'])+' riwayat ditutup.\n' if reset else 'Reset tersimpan: belum ada konfirmasi berhasil pada database ini.\n')
-        failed_reset=self.one("SELECT value FROM klikqris_settings WHERE key='diagnostic_history_reset'")
-        if failed_reset:
-            try:
-                detail=json.loads(failed_reset['value'])
-                text+='\nReset gagal terakhir: '+html.escape(str(detail['code']))+'\n'
-                text+='Tahap: '+html.escape(str(detail['stage']))+' • HTTP: -\n'
-                text+='Waktu: '+self.host.payment_receipts.format_wib(detail['checked_at'],compact=True)+' • ID: '+html.escape(str(detail['correlation_id']))+'\n'
-            except (ValueError,TypeError,KeyError):pass
-        if upstream_unavailable:
-            text+='\n⚠️ Nonaktifkan pembelian baru sementara. Periksa transaksi pending sebelum membuat invoice pengganti. HTTP 5xx dapat berasal dari gateway atau perantara jaringan; bukan bukti API key salah.\n'
-        if problems:text+='\n⚠️ '+html.escape('\n'.join(problems))+'\n'
-        if proof.get('endpoint'):
-            text+='Pemeriksaan: '+html.escape(str(proof['endpoint']))+'\n'
-            if proof.get('http_status'):text+='HTTP: '+str(int(proof['http_status']))+'\n'
-        if proof.get('history_http_status')==404:
-            text+='ℹ️ HTTP 404 riwayat bukan bukti autentikasi atau riwayat kosong.\n'
-        if not verified and settings['mode']=='gateway' and not problems and not proof.get('error'):
-            text+='API akan diverifikasi saat invoice pembayaran dibuat. Saldo masuk setelah pembayaran sah.\n'
-        if proof.get('source')=='original_account_status':
-            text+='Pemeriksaan lama memakai key asal. Key aktif diperiksa otomatis melalui alur invoice.\n'
-        if verified and proof.get('source') in {'invoice_created','existing_gateway_order'}:
-            text+='Verifikasi API memakai invoice nyata.\n'
-        connection=self.one('SELECT value FROM klikqris_settings WHERE key=?',('connection_'+settings['mode'],))
-        try:connection=json.loads(connection['value']) if connection else {}
-        except (ValueError,TypeError):connection={}
-        for title,item in [('Cek Koneksi terakhir',connection),('Create invoice terakhir',invoice)]:
-            if not isinstance(item,dict) or item.get('fingerprint')!=self.fingerprint():continue
-            stamp=item.get('checked_at',0)
-            text+='\n'+title+': '+html.escape(str(item.get('error') or item.get('source') or '-'))+'\n'
-            text+='Waktu: '+self.host.payment_receipts.format_wib(stamp,compact=True)+'\n'
-            text+='Tahap: '+html.escape(str(item.get('stage',item.get('source','-'))))+' • HTTP: '+str(int(item.get('http_status') or 0) or '-')+'\n'
-            text+='ID: '+html.escape(str(item.get('correlation_id') or '-'))+'\n'
-            if item.get('resolved_at'):
-                text+='Invoice yang sama dipastikan melalui GET status HTTP 200 pada '+self.host.payment_receipts.format_wib(item['resolved_at'],compact=True)+'. Respons create asli tetap dicatat di atas.\n'
-        for key in ('checkout_diagnostic','diagnostic_image','diagnostic_telegram'):
-            diagnostic=self.one('SELECT value FROM klikqris_settings WHERE key=?',(key,))
-            if diagnostic:
-                try:
-                    diagnostic=json.loads(diagnostic['value'])
-                    if key=='checkout_diagnostic':text+='\nKesalahan proses QRIS terakhir'+(' (teratasi)' if diagnostic.get('resolved_at') else ' (riwayat)')+'\n'
-                    text+='\nTahap: '+html.escape(str(diagnostic['stage']))+' • Kode: '+html.escape(str(diagnostic['code']))+' • HTTP: '+str(diagnostic['http_status'] or '-')+'\nID: '+html.escape(diagnostic['correlation_id'])+'\nWaktu: '+self.host.payment_receipts.format_wib(diagnostic['checked_at'],compact=True)+'\n'
-                    if diagnostic.get('cause_code'):text+='Penyebab: '+html.escape(str(diagnostic['cause_code']))+'\n'
-                    if diagnostic.get('transaction_state'):
-                        text+='Status transaksi: '+html.escape(str(diagnostic['transaction_state']))+' • Mode: '+html.escape(str(diagnostic.get('mode','')))+'\n'
-                        text+='Kredensial pembacaan: '+('akun asal' if diagnostic.get('credential')=='previous' else 'akun aktif')+'\n'
-                except (ValueError,TypeError,KeyError):pass
-        blocked=self.one('''SELECT COUNT(*) n FROM klikqris_transactions WHERE fingerprint!=?
-            AND state IN ('NEW','REQUESTING','CREATE_UNKNOWN','PENDING','PAID_VERIFIED','CANCELLED_LOCAL')
-            AND NOT EXISTS(SELECT 1 FROM klikqris_settings s WHERE s.key='archived_'||klikqris_transactions.id)''',(self.fingerprint(),))['n']
-        if blocked:
-            text+='\nKonfigurasi lama: '+str(blocked)+' transaksi belum final. Draft NEW yang belum dikirim dipulihkan saat checkout dibuka.\n'
-            text+='Semua request API memakai key aktif. Key lama hanya untuk membuka data terenkripsi secara lokal.\n'
-            text+='Untuk penutupan lokal yang Anda pilih, gunakan Reset Riwayat QRIS dan baca pratinjaunya. Invoice di KlikQRIS tidak otomatis dibatalkan.\n'
-        if self.config.normalized:
-            text+='\nℹ️ Format nilai environment dibaca otomatis; cukup isi nilainya saja.\n'
-        if note:text+='\n'+html.escape(note)+'\n'
-        rows=[[('⚙️ Pilih Mode','modes',None)],
-              [('🔴 Nonaktifkan' if ready else '🟢 Aktifkan KlikQRIS','toggle','off' if ready else 'on')],
-              [('📊 Riwayat Transaksi','history',0),('⏳ Transaksi Pending','pending',0)],
-              [('🔄 Rekonsiliasi','reconcile',None)],
-              [('🧹 Reset Riwayat QRIS','reset_preview',None)],
-              [('⬅️ Pengaturan Pembayaran','back',None)]]
-        if hasattr(self.host,'automatic_qris'):
-            rows.insert(-1,[('⚙️ Pilih Provider','providers',None)])
-        if settings['enabled'] and not ready:rows.insert(2,[('🔴 Nonaktifkan','toggle','off')])
-        await self.host.safe_edit_or_answer(call,text,reply_markup=self.owner_keyboard(rows),parse_mode='HTML')
 
     async def owner_list(self,call,*,pending=False,page=0):
         self.require_owner(call.from_user.id)
@@ -1900,23 +1347,8 @@ class Gateway:
         if page:nav.append(('⬅️ Sebelumnya',action,page-1))
         if (page+1)*6<count:nav.append(('Berikutnya ➡️',action,page+1))
         if nav:controls.append(nav)
-        controls.append([('🧹 Reset Riwayat QRIS','reset_preview',None)])
         controls.append([('⬅️ Kembali','menu',None)])
         await self.host.safe_edit_or_answer(call,text,reply_markup=self.owner_keyboard(controls),parse_mode='HTML')
-
-    async def owner_reset_preview(self,call):
-        plan=self.prepare_history_reset(call.from_user.id)
-        text=('🧹 <b>RESET RIWAYAT QRIS OTOMATIS</b>\n\n'
-              'Riwayat pada panel: '+str(plan['count'])+' transaksi.\n'
-              'Invoice belum final: '+str(plan['open'])+'.\n\n'
-              'Pesanan QRIS yang belum dibayar akan ditutup di bot dan reservasi stok dilepas. '
-              'Saldo, pesanan yang sudah dibayar, serta penanda pembayaran tetap disimpan.\n\n'
-              '<b>Ini tidak membatalkan invoice di KlikQRIS.</b> QR lama mungkin masih dapat dibayar; '
-              'pembayaran yang masuk belakangan perlu diperiksa owner. Jangan membayar QR lama.\n\n'
-              'Setelah reset, QRIS dijeda. Aktifkan kembali dari panel sebelum membuat pembelian baru dengan key aktif. '
-              'Reset tidak membuat invoice. Konfirmasi berlaku 10 menit dan harus diulang jika data berubah.')
-        await self.host.safe_edit_or_answer(call,text,reply_markup=self.owner_keyboard([
-            [('✅ Tutup & kosongkan riwayat','reset_commit',plan['token'])],[('⬅️ Batal','menu',None)]]),parse_mode='HTML')
 
     async def owner_detail(self,call,ident,*,confirm_credit=False):
         row=self.transaction(ident,call.from_user.id,admin=True)
@@ -1937,10 +1369,9 @@ class Gateway:
                 text+='\nWaktu: '+self.host.payment_receipts.format_wib(detail['checked_at'],compact=True)+' • ID: '+html.escape(detail['correlation_id'])
                 if detail['code'] in {'NOT_FOUND','ENDPOINT_NOT_FOUND'}:
                     text+='\n404 belum membuktikan create sebelumnya tidak terjadi; tidak ada POST pengganti.'
-                    text+='\nRekonsiliasi Status hanya membaca invoice ini. Untuk penutupan lokal, buka Reset Riwayat QRIS dan baca pratinjaunya.'
+                    text+='\nRekonsiliasi Status hanya membaca invoice ini.'
             except (ValueError,TypeError,KeyError):pass
         controls=[[('🔄 Rekonsiliasi Status','check',ident)]]
-        if not self.history_archived(ident):controls.append([('🧹 Reset Riwayat QRIS','reset_preview',None)])
         if row['state']=='REVIEW':
             if confirm_credit:
                 text+='\n\nPindahkan '+self.host.rupiah(row['amount'])+' ke wallet user tersebut? Order lama tetap dibatalkan; produk tidak dikirim. Penyesuaian/biaya QRIS tidak dikreditkan.'
@@ -1953,73 +1384,11 @@ class Gateway:
 def register(router,gateway):
     host=gateway.host
 
-    async def failure(call,exc,*,owner=False,reset=None):
-        codes={'CONFIG':'Periksa environment hosting yang ditandai pada panel KlikQRIS.',
-               'AUTH':'Autentikasi ditolak. Periksa API Key/Merchant ID dan izin akun.',
-               'NOT_READY':'Lengkapi konfigurasi dan matikan sandbox. Gateway biasa memakai Aktifkan KlikQRIS; MY PG memerlukan verifikasi merchant terhubung.',
-               'SANDBOX':'Sandbox sedang ON. Atur KLIKQRIS_SANDBOX=false dan redeploy sebelum mengaktifkan pembayaran nyata.',
-               'REJECTED':'API menolak pemeriksaan. Periksa status aktivasi gateway, API Key, Merchant ID, dan izin akun di dashboard KlikQRIS.',
-               'SCHEMA':'Bentuk respons API tidak sesuai dokumentasi; koneksi belum dinyatakan berhasil.',
-               'HTTP':'API mengembalikan status HTTP yang belum didukung; koneksi belum dinyatakan berhasil.',
-               'HISTORY_UNAVAILABLE':'Riwayat API HTTP 404: bukan bukti autentikasi berhasil atau riwayat kosong.',
-               'CONNECTION_UNVERIFIED':'Riwayat API tidak tersedia dan autentikasi endpoint status belum dapat dibuktikan. Pembayaran baru belum diaktifkan; tidak ada invoice dibuat.',
-               'ENDPOINT_NOT_FOUND':'Endpoint API mengembalikan HTTP 404. Periksa akses gateway pada akun KlikQRIS; ini tidak membuktikan transaksi bot hilang.',
-               'NOT_FOUND':'Transaksi belum ditemukan. Jangan membuat invoice pengganti untuk transaksi yang masih belum pasti.',
-               'NETWORK':'Koneksi API belum berhasil. Cek status invoice sebelum mencoba ulang.',
-               'UPSTREAM':'API/perantara mengembalikan HTTP 5xx. Hasil create mungkin belum pasti; rekonsiliasi dahulu.',
-               'DNS':'Resolusi DNS gagal.', 'TLS':'Verifikasi TLS gagal.', 'TIMEOUT':'Request timeout; cek status invoice sebelum mencoba ulang.',
-               'JSON_INVALID':'Respons API bukan JSON valid.',
-               'MISMATCH':'Referensi atau nominal tidak sesuai; saldo/produk belum diproses.',
-               'ACCOUNT_CHANGED':'Invoice memakai konfigurasi lama. API hanya memakai key aktif; key lama hanya membuka signature/QR tersimpan secara lokal. Rekonsiliasi atau periksa referensi dengan KlikQRIS, tanpa invoice pengganti.',
-               'BUSY':'Invoice masih diproses. Tunggu lalu Cek Status; jangan membuat tagihan pengganti.',
-               'RESET_CHANGED':'Data atau konfigurasi berubah, atau konfirmasi kedaluwarsa. Buka ulang Reset Riwayat QRIS; belum ada data ditutup.',
-               'RESET_REQUEST_ACTIVE':'Reset tertahan karena request pembayaran masih berjalan. Tunggu selesai, lalu buka ulang pratinjau reset.',
-               'RESET_DELIVERY_ACTIVE':'Reset tertahan karena pengiriman produk masih berjalan. Tunggu pengiriman selesai sebelum reset.',
-               'RESET_RECEIPT_ACTIVE':'Reset tertahan karena pengiriman atau pembersihan invoice masih berjalan. Tunggu lalu buka ulang reset.',
-               'RESET_PAYMENT_PENDING':'Reset tertahan karena pembayaran sah belum selesai diproses. Periksa Transaksi Pending terlebih dahulu.',
-               'RESET_PAYMENT_REVIEW':'Reset tertahan karena pembayaran perlu pemeriksaan owner. Selesaikan pemeriksaan sebelum reset.',
-               'RESET_NATIVE_PROCESSING':'Reset tertahan karena pesanan masih diproses. Periksa pesanan dan pengirimannya sebelum reset.',
-               'RESET_NATIVE_PAID':'Reset tertahan karena pesanan tercatat lunas tetapi status gateway belum selaras. Perlu pemeriksaan owner.',
-               'RESET_LEDGER_EXISTS':'Reset tertahan karena saldo sudah tercatat masuk. Perlu pemeriksaan penanda pembayaran oleh owner.',
-               'SQLITE':'Operasi database gagal. Periksa storage dan log hosting memakai ID diagnosis; reset belum disimpan.',
-               'STOCK':'Stok tidak mencukupi.', 'RATE_LIMIT':'Terlalu banyak permintaan. Tunggu sebelum mencoba kembali.',
-               'FORBIDDEN':'Akses ditolak.'}
-        text=codes.get(getattr(exc,'code',''),'Pembayaran belum dapat diproses; data transaksi tetap disimpan untuk pemeriksaan.') if owner else buyer_error(exc)
-        reset_label=''
-        if reset:
-            reset_label='Kode: '+reset['code']+' • ID: '+reset['correlation_id']
-            text=codes.get(reset['code'],text)+'\n'+reset_label
-        if not owner:gateway.record_checkout_failure(exc)
-        if owner and getattr(exc,'code','')=='NOT_FOUND' and str(getattr(call,'data','') or '').split(':')[2:3] in [['connect'],['toggle'],['mode']]:
-            text='Pemeriksaan koneksi mengembalikan HTTP 404. Ini bukan pencarian transaksi user; koneksi belum terverifikasi.'
-        if owner and getattr(exc,'code','')!='FORBIDDEN' and host.is_owner(call.from_user.id) and call.message and str(call.message.chat.type)=='private' and call.message.chat.id==call.from_user.id:
-            try:await gateway.owner_panel(call,note='❌ '+text)
-            except sqlite3.Error:
-                await host.safe_edit_or_answer(call,'⚠️ Pengaturan KlikQRIS belum dapat dibaca dari database. Coba kembali; transaksi tersimpan tetap dipertahankan.'+('\n'+reset_label if reset_label else ''),reply_markup=gateway.owner_keyboard([[('⬅️ Kembali','back',None)]]))
-        await host.safe_callback_notice(call,text[:190],show_alert=True)
-
-    @router.callback_query(F.data=='owner:auto_qris')
-    async def owner_entry(call,state):
-        try:
-            if not call.message or str(call.message.chat.type)!='private' or call.message.chat.id!=call.from_user.id:raise GatewayError('FORBIDDEN')
-            gateway.require_owner(call.from_user.id)
-            await state.clear()
-            await gateway.owner_panel(call)
-            await host.safe_callback_notice(call)
-        except (GatewayError,sqlite3.Error) as exc:await failure(call,exc,owner=True)
-
-    @router.callback_query(F.data.startswith('topupmethod:auto:'))
-    async def topup_entry(call,state):
-        try:
-            parts=call.data.split(':')
-            if len(parts)!=3 or not re.fullmatch(r'[0-9]{1,12}',parts[2]):raise GatewayError('INPUT')
-            await host.safe_callback_notice(call)
-            await gateway.topup(call,int(parts[2]),state)
-        except (GatewayError,sqlite3.Error) as exc:await failure(call,exc)
-
+    # Historical invoice buttons remain usable. No provider settings, new
+    # checkout, top-up or merchant setup handlers are registered here.
     @router.callback_query(F.data.startswith(PREFIX))
     async def callback(call,state):
-        owner=False;reset_action=''
+        owner=False
         try:
             if not call.message or str(call.message.chat.type)!='private' or call.message.chat.id!=call.from_user.id:raise GatewayError('FORBIDDEN')
             parts=str(call.data or '').split(':')
@@ -2028,7 +1397,6 @@ def register(router,gateway):
             owner=scope=='a'
             if owner:gateway.require_owner(call.from_user.id)
             elif scope!='u':raise GatewayError('INPUT')
-            if owner and action in {'reset_preview','reset_commit'}:reset_action=action
             gateway.bot=call.bot
             ok,_=host.persistent_rate_limit(call.from_user.id,'autoqris_callback',limit=20,window_seconds=60)
             if not ok:raise GatewayError('RATE_LIMIT')
@@ -2040,38 +1408,10 @@ def register(router,gateway):
                 elif action=='cancel':await gateway.cancel(call,value)
                 else:raise GatewayError('INPUT')
                 return
-            if action!='my_pg_input':await state.clear()
-            if action=='menu':await gateway.owner_panel(call)
-            elif action=='providers':await host.automatic_qris.owner_provider_menu(host,call)
-            elif action=='reset_preview':await gateway.owner_reset_preview(call)
-            elif action=='reset_commit':
-                previous=gateway.last_reset_result()
-                result=gateway.apply_history_reset(call.from_user.id,value)
-                note=('Konfirmasi ini sudah pernah disimpan; tidak ada reset baru. Riwayat setelah reset tersebut tetap ada. Buka Reset Riwayat QRIS untuk pratinjau baru.'
-                      if result==previous else str(result['count'])+' riwayat QRIS ditutup. QRIS dijeda; pilih Aktifkan saat siap memakai key aktif. Invoice provider tidak dibatalkan otomatis.')
-                await gateway.owner_panel(call,note=note)
-            elif action=='connect':
-                if gateway.settings()['mode']=='my_pg':
-                    await state.set_state(AutoQRISAdminState.merchant_reference)
-                    return await host.safe_edit_or_answer(call,'Kirim ID transaksi MY PG yang sudah ada pada merchant terhubung. Pemeriksaan hanya membaca API; tidak membuat tagihan percobaan. Jangan kirim token sesi atau cookie.',reply_markup=gateway.owner_keyboard([[('⬅️ Batal','menu',None)]]))
-                await gateway.check_connection(call.from_user.id)
-                await gateway.owner_panel(call,note='Pemeriksaan selesai; tidak ada transaksi dibuat.')
-            elif action=='toggle':
-                if value not in {'on','off'}:raise GatewayError('INPUT')
-                if value=='on':await gateway.activate(call.from_user.id)
-                else:gateway.change(call.from_user.id,'enabled',False)
-                await gateway.owner_panel(call,note='KlikQRIS berhasil diaktifkan untuk membuat invoice pembayaran.' if value=='on' else 'KlikQRIS dinonaktifkan untuk pembayaran baru; transaksi berjalan tetap diperiksa.')
-            elif action=='modes':
-                await host.safe_edit_or_answer(call,'Pilih PG KlikQRIS untuk gateway biasa, lalu Aktifkan KlikQRIS. API dibuktikan melalui invoice pembayaran nyata. MY PG memerlukan merchant terhubung dan transaksi existing yang berhasil diverifikasi.',reply_markup=gateway.owner_keyboard([[('PG KlikQRIS • Gateway biasa','mode','gateway')],[('MY PG • verifikasi merchant','my_pg_input',None)],[('⬅️ Kembali','menu',None)]]))
-            elif action=='mode':
-                if value!='gateway':raise GatewayError('INPUT')
-                gateway.change(call.from_user.id,'mode',value)
-                await gateway.owner_panel(call)
-            elif action=='my_pg_input':
-                gateway.change(call.from_user.id,'mode','my_pg')
-                await state.set_state(AutoQRISAdminState.merchant_reference)
-                await host.safe_edit_or_answer(call,'Hubungkan merchant MY PG di dashboard terlebih dahulu. Kirim satu ID transaksi MY PG yang sudah ada untuk pemeriksaan API. Jangan kirim API Key, token sesi atau cookie. Mode MY PG dipilih dan pembelian baru dinonaktifkan. Verifikasi diperlukan sebelum aktivasi.',reply_markup=gateway.owner_keyboard([[('⬅️ Batal','menu',None)]]))
-            elif action in {'history','pending'}:
+            if action in {'menu','providers','toggle','mode','modes','connect','my_pg_input'}:
+                return await host.PAYINAJA_GATEWAY.owner_panel(call)
+            if not gateway.has_history():raise GatewayError('NOT_FOUND')
+            if action in {'history','pending'}:
                 if value is None or not re.fullmatch(r'[0-9]{1,6}',value):raise GatewayError('INPUT')
                 await gateway.owner_list(call,pending=action=='pending',page=int(value))
             elif action=='reconcile':
@@ -2087,20 +1427,8 @@ def register(router,gateway):
                 await host.safe_edit_or_answer(call,'💳 Pengaturan Pembayaran',reply_markup=host.qris_settings_menu())
             else:raise GatewayError('INPUT')
         except (GatewayError,sqlite3.Error) as exc:
-            detail=gateway.record_reset_failure(exc,reset_action) if reset_action else None
-            await failure(call,exc,owner=owner,reset=detail)
+            if not owner:gateway.record_checkout_failure(exc)
+            text='Transaksi lama tidak tersedia atau akses ditolak.' if owner else buyer_error(exc)
+            await host.safe_callback_notice(call,text,show_alert=True)
 
-    @router.message(AutoQRISAdminState.merchant_reference,F.text & ~F.text.startswith('/') & ~F.text.in_(TEXT_MENU_ACTIONS))
-    async def merchant_reference_input(message,state):
-        if not host.is_owner(message.from_user.id) or str(message.chat.type)!='private' or message.chat.id!=message.from_user.id:
-            return await message.answer('Akses ditolak.')
-        try:
-            await gateway.check_connection(message.from_user.id,my_pg_reference=reference((message.text or '').strip()))
-            gateway.change(message.from_user.id,'mode','my_pg')
-            await state.clear()
-            await message.answer('MY PG berhasil diperiksa melalui transaksi existing. Mode dipilih; aktifkan pengajuan dari panel QRIS Otomatis bila diperlukan.',reply_markup=gateway.owner_keyboard([[('⚙️ QRIS Otomatis','menu',None)]]))
-        except (GatewayError,sqlite3.Error) as exc:
-            code=exc.code if isinstance(exc,GatewayError) else 'STORAGE'
-            status=exc.http_status if isinstance(exc,GatewayError) else 0
-            await message.answer('Kode: '+html.escape(str(code))+' • HTTP: '+str(status or '-')+'\nMY PG belum dapat diverifikasi. Periksa merchant terhubung dan ID transaksi yang benar, atau kembali ke gateway biasa.',reply_markup=gateway.owner_keyboard([[('⬅️ Kembali','menu',None)]]))
     return gateway

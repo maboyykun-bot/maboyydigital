@@ -1,11 +1,11 @@
-# MaboyyDigital v17.71
+# MaboyyDigital v17.73
 
 Bot Telegram untuk penjualan produk digital dan pengelolaan transaksi.
 
 ## Fitur
 
 - Katalog produk, stok, keranjang dan riwayat pesanan.
-- Saldo, QRIS Otomatis (KlikQRIS/Payinaja), QRIS manual dan transfer rekening.
+- Saldo, QRIS Otomatis (PayinAja), QRIS manual dan transfer rekening.
 - Pengiriman produk, OTP, layanan Sosmed dan API mitra.
 
 ## Menjalankan

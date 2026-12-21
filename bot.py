@@ -238,7 +238,7 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.71"
+BOT_VERSION = "17.73"
 SCHEMA_VERSION = 207
 
 CHECKOUT_TERMS_SHORT = (
@@ -1147,14 +1147,7 @@ def init_db():
     """)
     add_column_if_missing(conn,"tools_user_access","vip_expires_at","REAL DEFAULT NULL")
     add_column_if_missing(conn,"tools_user_access","vip_source","TEXT NOT NULL DEFAULT 'owner'")
-    cur.execute('''CREATE TABLE IF NOT EXISTS tools_vip_purchases(
-        id TEXT PRIMARY KEY,user_id INTEGER NOT NULL CHECK(user_id>0),
-        price_idr INTEGER NOT NULL CHECK(price_idr=20000),
-        order_id INTEGER UNIQUE,payment_method TEXT NOT NULL DEFAULT '',
-        state TEXT NOT NULL DEFAULT 'QUOTED',quote_expires_at REAL NOT NULL,
-        activated_at REAL,access_expires_at REAL,created_at REAL NOT NULL,updated_at REAL NOT NULL,
-        FOREIGN KEY(order_id) REFERENCES orders(id))''')
-    cur.execute('CREATE INDEX IF NOT EXISTS idx_tools_vip_buyer ON tools_vip_purchases(user_id,created_at)')
+    init_tools_vip_purchases(conn)
     # Read-only checker usage only: existing VIP, wallet and payment tables stay intact.
     cur.execute('''CREATE TABLE IF NOT EXISTS tools_mlbb_checks(
         id TEXT PRIMARY KEY, user_id INTEGER NOT NULL CHECK(user_id>0),
@@ -1431,6 +1424,7 @@ def init_db():
         "loyalty_silver": "250000",
         "loyalty_gold": "750000",
         "loyalty_vip": "2000000",
+        TOOLS_VIP_PRICE_KEY: str(TOOLS_VIP_PRICE_IDR),
         "maintenance_mode": "0",
         "cashback_percent": "0",
         "daily_report_enabled": "1",
@@ -2280,23 +2274,33 @@ def invoice(order_id):
     return f"MBY-{order_id:06d}"
 
 
-def get_setting(key, default=""):
-    conn = db()
-    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-    conn.close()
-    return row["value"] if row else default
+def get_setting(key, default="", *, conn=None):
+    own = conn is None
+    if own:
+        conn = db()
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+    finally:
+        if own:
+            conn.close()
 
 
-def set_setting(key, value):
-    conn = db()
-    conn.execute(
-        """INSERT INTO settings(key, value) VALUES(?,?)
-           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-        (key, str(value))
-    )
-    conn.commit()
-    conn.close()
-
+def set_setting(key, value, *, conn=None):
+    own = conn is None
+    if own:
+        conn = db()
+    try:
+        conn.execute(
+            """INSERT INTO settings(key, value) VALUES(?,?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (key, str(value))
+        )
+        if own:
+            conn.commit()
+    finally:
+        if own:
+            conn.close()
 
 
 def ensure_wallet(user_id: int):
@@ -3779,7 +3783,8 @@ async def prepare_preorder_paid_order(order_id: int, bot: Bot) -> bool:
 
 
 async def fulfill_order(order_id: int, bot: Bot) -> bool:
-    gateway=automatic_qris.for_native(_otp_sys.modules[__name__],'order',order_id) or KLIKQRIS_GATEWAY
+    gateway=automatic_qris.for_native(_otp_sys.modules[__name__],'order',order_id)
+    if gateway is None:return await _fulfill_order_impl(order_id,bot)
     if gateway is PAYINAJA_GATEWAY:
         await payinaja_order_notice(bot,order_id,'confirmed')
     result=await gateway.fulfill_once(order_id,bot,_fulfill_order_impl)
@@ -4926,12 +4931,7 @@ def checkout_note_keyboard(variant_id: int, qty: int):
 def payment_method_keyboard(variant_id: int, qty: int):
     qty = 1
     auto_ready = auto_payment_ready()
-    auto_label = '⚡ QR Otomatis'
-    try:
-        if not auto_ready and automatic_qris.selected(_otp_sys.modules[__name__]) == 'payinaja':
-            auto_label += ' • Belum Tersedia'
-    except (klikqris_gateway.GatewayError, sqlite3.Error):
-        pass
+    auto_label = '⚡ QR Otomatis' if auto_ready else '⚡ QR Otomatis • Belum Tersedia'
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text='💳 Pay Manual',callback_data=f'paymanual:{variant_id}:{qty}')],
         [InlineKeyboardButton(text=auto_label,callback_data=(
@@ -6600,7 +6600,7 @@ def topup_payment_method_keyboard(amount: int):
         )]
     ]
     if automatic_qris.available(_otp_sys.modules[__name__]):
-        rows.insert(0,[InlineKeyboardButton(text=klikqris_gateway.LABEL,callback_data=f'topupmethod:auto:{amount}')])
+        rows.insert(0,[InlineKeyboardButton(text=payinaja_gateway.LABEL,callback_data=f'topupmethod:auto:{amount}')])
     if bank_transfer_ready():
         rows.append([
             InlineKeyboardButton(
@@ -8285,28 +8285,18 @@ async def transaction_self_test():
     except Exception as exc:
         checks.append(("Demo Isolation",False,str(exc)[:100]))
 
-    # Read-only readiness: provider choice does not create or authenticate invoices.
+    # Read-only PayinAja readiness; no invoice is issued during the test.
     auto_healthy = False
     auto_untested = False
     try:
-        chosen=automatic_qris.selected(_otp_sys.modules[__name__])
-        gateway_settings=KLIKQRIS_GATEWAY.settings()
-        klik_ready=KLIKQRIS_GATEWAY.ready()
-        klik_verified=KLIKQRIS_GATEWAY.verified(gateway_settings["mode"])
-        create_ok,create_detail=KLIKQRIS_GATEWAY.invoice_creation_health(gateway_settings["mode"])
-        optional=chosen!="klikqris" or not gateway_settings["enabled"]
-        checks.append(("KlikQRIS",optional or klik_ready,"provider tidak dipilih" if chosen!="klikqris" else "izin invoice aktif; autentikasi terpisah" if klik_ready else "nonaktif / belum siap"))
-        checks.append(("KlikQRIS API",optional or klik_verified,"terakhir terverifikasi" if klik_verified else "belum terverifikasi; tidak membuat invoice uji"))
-        checks.append(("KlikQRIS Create",optional or create_ok,create_detail))
         payi_ready=PAYINAJA_GATEWAY.ready()
         payi_verified=PAYINAJA_GATEWAY.proof().get("approved") is True
         payi_create,payi_detail=PAYINAJA_GATEWAY.creation_health()
-        optional_payi=chosen!="payinaja"
-        checks.append(("Payinaja",optional_payi or payi_ready,"izin invoice aktif" if payi_ready else "nonaktif / belum siap"))
-        checks.append(("Payinaja API",optional_payi or payi_verified,"GET profil approved" if payi_verified else "belum terverifikasi; tidak membuat invoice uji"))
-        checks.append(("Payinaja Create",optional_payi or payi_create,payi_detail))
-        auto_healthy=(klik_ready and klik_verified and create_ok) if chosen=="klikqris" else (payi_ready and payi_verified and payi_create)
-        auto_untested=chosen=="payinaja" and payi_ready and payi_verified and payi_create is None
+        checks.append(("Payinaja",payi_ready,"izin invoice aktif" if payi_ready else "nonaktif / belum siap"))
+        checks.append(("Payinaja API",payi_verified,"GET profil approved" if payi_verified else "belum terverifikasi; tidak membuat invoice uji"))
+        checks.append(("Payinaja Create",payi_create,payi_detail))
+        auto_healthy=(payi_ready and payi_verified and payi_create)
+        auto_untested=payi_ready and payi_verified and payi_create is None
     except (sqlite3.Error,klikqris_gateway.GatewayError):
         checks.append(("QRIS Otomatis",False,"CONFIG/SQLITE: pengaturan belum dapat dibaca"))
     qris_ready = bool(get_setting("qris_file_id",""))
@@ -10274,7 +10264,7 @@ def unique_code_for_order(conn=None):
 
 
 def auto_payment_ready():
-    return automatic_qris.available(_otp_sys.modules[__name__]) or (automatic_qris.legacy_allowed(_otp_sys.modules[__name__]) and shopeepay_ready())
+    return automatic_qris.available(_otp_sys.modules[__name__])
 
 
 def shopeepay_ready():
@@ -13868,7 +13858,8 @@ class OwnerAuditMiddleware(BaseMiddleware):
 
         if user_id and is_owner(user_id):
             # A navigation callback ends the previous custom-price input flow.
-            if callback_data not in {"", "noop", "newprodprice:custom", "addvariantprice:custom"}:
+            vip_price_action=callback_data.startswith("toolsvipprice:")
+            if not vip_price_action and callback_data not in {"", "noop", "newprodprice:custom", "addvariantprice:custom"}:
                 try:
                     session=get_owner_input_session(user_id)
                     if session and session.get("flow") in {"product_custom_price", "variant_custom_price"}:
@@ -13877,7 +13868,7 @@ class OwnerAuditMiddleware(BaseMiddleware):
                     logging.exception("Custom-price session cleanup failed during owner navigation.")
 
             # Any navigation away from QRIS upload clears the old image-upload flag.
-            if callback_data != "owner:qris_set":
+            if not vip_price_action and callback_data != "owner:qris_set":
                 try:
                     set_setting("qris_upload_pending","0")
                 except Exception:
@@ -13932,6 +13923,7 @@ def shopping_navigation_states() -> set:
         *(item.state for item in sosmed_ui.SosmedOrderState.__all_states__),
         *(item.state for item in bank_accounts.BankState.__all_states__),
         *(item.state for item in CekMLBBState.__all_states__),
+        ToolsVipPriceState.amount.state, ToolsVipPriceState.confirm.state,
         CheckoutState.waiting_note.state, CheckoutState.waiting_voucher.state,
         CheckoutState.waiting_payment_proof.state, CheckoutState.waiting_family_gmail.state,
         ReviewState.waiting_comment.state, LoginProofState.waiting_photo.state,
@@ -13945,6 +13937,8 @@ async def shopping_navigation_exit(user_id: int, state: FSMContext = None):
     if state is None:
         return
     current = await state.get_state()
+    if current in (ToolsVipPriceState.amount.state, ToolsVipPriceState.confirm.state):
+        return await close_tools_vip_price_edit(state)
     if current is not None and current not in shopping_navigation_states():
         return
     conn = db()
@@ -18084,8 +18078,75 @@ def update_tool_log(log_id: int, *, status: str,http_status: int=0,reference: st
     conn.commit(); conn.close()
 
 
-TOOLS_VIP_PRICE_IDR=20000
+TOOLS_VIP_PRICE_KEY="tools_vip_price_idr"
+TOOLS_VIP_PRICE_IDR=20000  # Default only
 TOOLS_VIP_QUOTE_SECONDS=300
+
+
+def init_tools_vip_purchases(conn):
+    # A savepoint also works inside the existing startup transaction.
+    conn.execute("SAVEPOINT vip_price_schema")
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS tools_vip_purchases(
+            id TEXT PRIMARY KEY,user_id INTEGER NOT NULL CHECK(user_id>0),
+            price_idr INTEGER NOT NULL CHECK(price_idr>0 AND typeof(price_idr)='integer'),
+            order_id INTEGER UNIQUE,payment_method TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'QUOTED',quote_expires_at REAL NOT NULL,
+            activated_at REAL,access_expires_at REAL,created_at REAL NOT NULL,updated_at REAL NOT NULL,
+            FOREIGN KEY(order_id) REFERENCES orders(id))""")
+        sql=conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tools_vip_purchases'").fetchone()[0]
+        # Keep the original columns, unique constraints and foreign keys.
+        updated=re.sub(r'CHECK\s*\(\s*price_idr\s*=\s*20000\s*\)', "CHECK(price_idr>0 AND typeof(price_idr)='integer')", sql, flags=re.I)
+        if updated!=sql:
+            objects=conn.execute("""SELECT sql FROM sqlite_master WHERE tbl_name='tools_vip_purchases'
+                AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()
+            conn.execute(updated.replace('tools_vip_purchases','tools_vip_purchases_new',1))
+            conn.execute("INSERT INTO tools_vip_purchases_new SELECT * FROM tools_vip_purchases")
+            conn.execute("DROP TABLE tools_vip_purchases")
+            conn.execute("ALTER TABLE tools_vip_purchases_new RENAME TO tools_vip_purchases")
+            for obj in objects:
+                conn.execute(obj[0])
+            if conn.execute("PRAGMA foreign_key_check(tools_vip_purchases)").fetchone():
+                raise sqlite3.IntegrityError("Referensi order VIP tidak valid.")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tools_vip_buyer ON tools_vip_purchases(user_id,created_at)")
+    except Exception:
+        conn.execute("ROLLBACK TO vip_price_schema")
+        raise
+    finally:
+        conn.execute("RELEASE vip_price_schema")
+
+
+def tools_vip_price(conn=None) -> int:
+    value=get_setting(TOOLS_VIP_PRICE_KEY,TOOLS_VIP_PRICE_IDR,conn=conn)
+    if not re.fullmatch(r'[0-9]{1,13}',str(value)) or not 0<int(value)<=klikqris_gateway.MAX_AMOUNT:
+        raise ValueError('Harga VIP tidak valid. Hubungi owner.')
+    return int(value)
+
+
+def save_tools_vip_price(actor_id: int, previous: int, price: int):
+    if not is_owner(actor_id):
+        raise PermissionError('Hanya owner yang dapat mengubah harga VIP.')
+    if type(price) is not int or not 0<price<=klikqris_gateway.MAX_AMOUNT:
+        raise ValueError('Harga VIP tidak valid.')
+    conn=db()
+    try:
+        begin_immediate_retry(conn)
+        if tools_vip_price(conn)!=previous:
+            raise ValueError('Harga sudah berubah. Silakan periksa kembali.')
+        if previous!=price:
+            set_setting(TOOLS_VIP_PRICE_KEY,price,conn=conn)
+            # Retire the old buttons even if the owner later restores that price.
+            conn.execute("""UPDATE tools_vip_purchases SET state='STALE',updated_at=?
+                WHERE state='QUOTED' AND order_id IS NULL""",(time.time(),))
+            conn.execute("UPDATE products SET price=? WHERE product_type='tools_vip'",(price,))
+            conn.execute("""UPDATE product_variants SET price=? WHERE code='__tools_vip_monthly__'
+                AND product_id IN (SELECT id FROM products WHERE product_type='tools_vip')""",(price,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def tools_vip_next_month(value: float) -> float:
@@ -18131,18 +18192,19 @@ def tools_vip_status_text(user_id: int) -> str:
 
 
 def tools_vip_catalog(conn):
+    price=tools_vip_price(conn)
     # Internal service metadata only. Inactive records never enter /start's
     # active catalog, and no account inventory is created/reserved for VIP.
     product=conn.execute("SELECT id FROM products WHERE product_type='tools_vip' ORDER BY id LIMIT 1").fetchone()
     if product:product_id=product['id']
     else:
         product_id=conn.execute('''INSERT INTO products(name,description,price,stock,active,product_type,fulfillment_mode)
-            VALUES('VIP /tools','Akses VIP /tools selama 1 bulan.',?,0,0,'tools_vip','ready')''',(TOOLS_VIP_PRICE_IDR,)).lastrowid
+            VALUES('VIP /tools','Akses VIP /tools selama 1 bulan.',?,0,0,'tools_vip','ready')''',(price,)).lastrowid
     variant=conn.execute("SELECT id FROM product_variants WHERE product_id=? AND code='__tools_vip_monthly__' ORDER BY id LIMIT 1",(product_id,)).fetchone()
     if variant:variant_id=variant['id']
     else:
         variant_id=conn.execute('''INSERT INTO product_variants(product_id,name,code,price,stock,active)
-            VALUES(?,'1 bulan','__tools_vip_monthly__',?,0,0)''',(product_id,TOOLS_VIP_PRICE_IDR)).lastrowid
+            VALUES(?,'1 bulan','__tools_vip_monthly__',?,0,0)''',(product_id,price)).lastrowid
     return product_id,variant_id
 
 
@@ -18151,15 +18213,16 @@ def tools_vip_quote(user_id: int):
     conn=db()
     try:
         begin_immediate_retry(conn)
+        price=tools_vip_price(conn)
         row=conn.execute('''SELECT p.* FROM tools_vip_purchases p LEFT JOIN orders o ON o.id=p.order_id
-            WHERE p.user_id=? AND ((p.order_id IS NULL AND p.quote_expires_at>? AND p.state='QUOTED')
+            WHERE p.user_id=? AND ((p.order_id IS NULL AND p.quote_expires_at>? AND p.state='QUOTED' AND p.price_idr=?)
                 OR (p.activated_at IS NULL AND o.status IN ('pending','paid_pending_delivery') AND o.payment_status NOT IN ('cancelled','expired')))
-            ORDER BY p.created_at DESC LIMIT 1''',(user_id,now)).fetchone()
+            ORDER BY p.created_at DESC LIMIT 1''',(user_id,now,price)).fetchone()
         if not row:
             ident=secrets.token_hex(10)
             conn.execute('''INSERT INTO tools_vip_purchases
                 (id,user_id,price_idr,quote_expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?)''',
-                (ident,user_id,TOOLS_VIP_PRICE_IDR,now+TOOLS_VIP_QUOTE_SECONDS,now,now))
+                (ident,user_id,price,now+TOOLS_VIP_QUOTE_SECONDS,now,now))
             row=conn.execute('SELECT * FROM tools_vip_purchases WHERE id=?',(ident,)).fetchone()
         conn.commit()
         return dict(row)
@@ -18180,17 +18243,21 @@ def tools_vip_purchase_row(ident: str,user_id: int):
 
 def tools_vip_activate(conn,purchase,order):
     if purchase['activated_at'] is not None:return
-    if (order['user_id']!=purchase['user_id'] or order['payment_status']!='paid'
+    price=purchase['price_idr']
+    if (price<=0 or order['id']!=purchase['order_id'] or order['payment_method']!=purchase['payment_method']
+            or order['user_id']!=purchase['user_id'] or order['payment_status']!='paid'
             or order['status'] in {'cancelled','expired'} or order['qty']!=1
-            or order['total']!=TOOLS_VIP_PRICE_IDR or order['discount_amount'] or purchase['price_idr']!=TOOLS_VIP_PRICE_IDR):
+            or order['total']!=price or order['unit_price']!=price or order['discount_amount']
+            or (order['payment_total'] or 0)<price):
         raise ValueError('Pembayaran VIP belum terverifikasi.')
     if order['payment_method']=='WALLET':
-        verified=conn.execute("SELECT 1 FROM wallet_ledger WHERE user_id=? AND type='PURCHASE' AND reference=? AND amount=?",(order['user_id'],invoice(order['id']),-TOOLS_VIP_PRICE_IDR)).fetchone()
+        if order['payment_total']!=price:raise ValueError('Nominal pembayaran VIP tidak sesuai.')
+        verified=conn.execute("SELECT 1 FROM wallet_ledger WHERE user_id=? AND type='PURCHASE' AND reference=? AND amount=?",(order['user_id'],invoice(order['id']),-price)).fetchone()
     elif order['payment_method']==klikqris_gateway.METHOD:
         verified=conn.execute('''SELECT 1 FROM klikqris_transactions WHERE purpose='order' AND entity_id=?
             AND user_id=? AND amount=? AND total_amount=? AND verified_total=total_amount
             AND api_verified_at>0 AND sandbox=0 AND provider_status IN ('SUCCESS','PAID')
-            AND state IN ('PAID_VERIFIED','SETTLED')''',(order['id'],order['user_id'],TOOLS_VIP_PRICE_IDR,order['payment_total'])).fetchone()
+            AND state IN ('PAID_VERIFIED','SETTLED')''',(order['id'],order['user_id'],price,order['payment_total'])).fetchone()
     elif order['payment_method']==payinaja_gateway.METHOD:
         verified=PAYINAJA_GATEWAY.payment_authorized(conn,'order',order['id'],settled=True)
     else:verified=None
@@ -18199,13 +18266,14 @@ def tools_vip_activate(conn,purchase,order):
     access=conn.execute('SELECT * FROM tools_user_access WHERE user_id=?',(purchase['user_id'],)).fetchone()
     permanent=bool(access and access['enabled'] and access['vip_expires_at'] is None)
     until=None if permanent else tools_vip_next_month(max(now,float(access['vip_expires_at'] or 0) if access and access['enabled'] else 0))
+    changed=conn.execute("UPDATE tools_vip_purchases SET state='ACTIVE',activated_at=?,access_expires_at=?,updated_at=? WHERE id=? AND activated_at IS NULL",(now,until,now,purchase['id'])).rowcount
+    if not changed:return
     if not permanent:
         conn.execute('''INSERT INTO tools_user_access(user_id,enabled,granted_by,created_at,updated_at,vip_expires_at,vip_source)
             VALUES(?,1,0,?,?,?,'purchase') ON CONFLICT(user_id) DO UPDATE SET enabled=1,
             granted_by=0,updated_at=excluded.updated_at,vip_expires_at=excluded.vip_expires_at,vip_source='purchase' ''',
             (purchase['user_id'],stamp,stamp,until))
     detail='VIP /tools aktif '+('dari owner.' if until is None else 'hingga '+payment_receipts.format_wib(until)+'.')
-    conn.execute("UPDATE tools_vip_purchases SET state='ACTIVE',activated_at=?,access_expires_at=?,updated_at=? WHERE id=? AND activated_at IS NULL",(now,until,now,purchase['id']))
     conn.execute('''UPDATE orders SET status='completed',fulfillment_status='delivered',account_sent=1,
         stock_reserved=0,reserved_until='',completed_at=?,delivery_text=?,last_delivery_error=''
         WHERE id=? AND payment_status='paid' ''',(stamp,detail,order['id']))
@@ -18242,21 +18310,30 @@ async def tools_vip_public_guard(event) -> bool:
     return True
 
 
-async def render_tools_vip_menu(call: CallbackQuery):
+class ToolsVipPriceChanged(ValueError):
+    pass
+
+
+async def render_tools_vip_menu(call: CallbackQuery, *, price_changed=False):
     access=tools_vip_access(call.from_user.id)
-    text=('👑 <b>VIP /TOOLS</b>\n\nHarga: <b>Rp20.000 / bulan</b>\n'
+    permanent=bool(access and access['enabled'] and access['vip_expires_at'] is None)
+    purchase=None if permanent else tools_vip_quote(call.from_user.id)
+    price=purchase['price_idr'] if purchase else tools_vip_price()
+    text=(f'👑 <b>VIP /TOOLS</b>\n\nHarga: <b>{rupiah(price)} / bulan</b>\n'
           'Masa aktif: <b>1 bulan</b>\n'
           f"VIP Anda: <b>{html.escape(tools_vip_status_text(call.from_user.id))}</b>\n"
           f"Saldo Kamu: <b>{rupiah(get_balance(call.from_user.id))}</b>\n\n"
           'Akses Magic Link dan aktivasi premium AM mengikuti batas penggunaan /tools.\n'
           'Perpanjangan dibayar saat Anda memilih membelinya.')
-    if access and access['enabled'] and access['vip_expires_at'] is None:
+    if permanent:
         return await safe_edit_or_answer(call,text+'\n\nAkses dari owner sudah aktif; tidak perlu membeli VIP.',reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='⬅️ /tools',callback_data='utools:home')]]),parse_mode='HTML')
-    purchase=tools_vip_quote(call.from_user.id)
+    if price_changed:
+        text+='\n\n⚠️ Harga telah berubah. Pilih metode pembayaran dan konfirmasi ulang.'
     if purchase['order_id']:
         gateway=automatic_qris.for_native(_otp_sys.modules[__name__],'order',purchase['order_id'])
         transaction=gateway.linked('order',purchase['order_id']) if gateway else None
         if transaction:return await gateway.show_payment(call,transaction['id'])
+        raise ValueError('Invoice VIP sedang diproses. Periksa riwayat transaksi.')
     ident=purchase['id']
     await safe_edit_or_answer(call,text,reply_markup=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text='💰 Bayar Saldo',callback_data='utools:vip:method:w:'+ident)],
@@ -18278,13 +18355,19 @@ async def user_tools_vip_purchase(call: CallbackQuery,state: FSMContext):
         purchase=tools_vip_purchase_row(parts[4],call.from_user.id)
         if purchase['activated_at'] is not None:
             return await payment_receipts.notify(_otp_sys.modules[__name__],call.bot,'order',purchase['order_id'])
-        if not purchase['order_id'] and purchase['quote_expires_at']<=time.time():raise ValueError('Pilihan VIP sudah kedaluwarsa. Buka VIP dari /tools lagi.')
+        if not purchase['order_id']:
+            if purchase['state']!='QUOTED' or purchase['price_idr']!=tools_vip_price():
+                raise ToolsVipPriceChanged()
+            if purchase['quote_expires_at']<=time.time():raise ValueError('Pilihan VIP sudah kedaluwarsa. Buka VIP dari /tools lagi.')
+        elif parts[2]=='method' or (parts[3]=='q' and purchase['payment_method']==klikqris_gateway.METHOD):
+            return await render_tools_vip_menu(call)
         if parts[2]=='method':
             label='Saldo Bot' if parts[3]=='w' else '⚡ QRIS Otomatis'
-            text=('👑 <b>KONFIRMASI VIP /TOOLS</b>\n\nHarga: <b>Rp20.000</b>\n'
+            amount=rupiah(purchase['price_idr'])
+            text=(f'👑 <b>KONFIRMASI VIP /TOOLS</b>\n\nHarga: <b>{amount}</b>\n'
                   'Masa aktif: <b>1 bulan</b>\nMetode: <b>'+label+'</b>\n'
                   f'Saldo Kamu: <b>{rupiah(get_balance(call.from_user.id))}</b>\n\n'
-                  +('Biaya/penyesuaian QRIS dari sistem ditampilkan pada invoice sebelum dibayar.' if parts[3]=='q' else 'Saldo berkurang tepat Rp20.000 setelah Anda konfirmasi.'))
+                  +('Biaya/penyesuaian QRIS dari sistem ditampilkan pada invoice sebelum dibayar.' if parts[3]=='q' else f'Saldo berkurang tepat {amount} setelah Anda konfirmasi.'))
             return await safe_edit_or_answer(call,text,reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text='✅ Bayar & Aktifkan VIP' if parts[3]=='w' else '✅ Buat QRIS VIP',callback_data='utools:vip:pay:'+parts[3]+':'+purchase['id'])],
                 [InlineKeyboardButton(text='⬅️ Kembali',callback_data='utools:vip')]]),parse_mode='HTML')
@@ -18308,29 +18391,33 @@ async def user_tools_vip_purchase(call: CallbackQuery,state: FSMContext):
                     if not order or order['payment_method']!=method:raise ValueError('Invoice VIP sudah dibuat dengan metode lain. Selesaikan atau batalkan invoice tersebut.')
                     if order['status'] in {'cancelled','expired'}:raise ValueError('Invoice VIP sudah tidak aktif. Buka VIP dari /tools untuk membeli lagi.')
                 else:
+                    # Repeat the check under the same write lock as order creation and debit.
+                    price=tools_vip_price(conn)
+                    if purchase['state']!='QUOTED' or purchase['price_idr']!=price:
+                        raise ToolsVipPriceChanged()
                     if purchase['quote_expires_at']<=time.time():raise ValueError('Pilihan VIP kedaluwarsa. Buka VIP kembali.')
                     access=conn.execute('SELECT * FROM tools_user_access WHERE user_id=?',(call.from_user.id,)).fetchone()
                     if access and access['enabled'] and access['vip_expires_at'] is None:raise ValueError('VIP dari owner sudah aktif; tidak perlu membeli lagi.')
                     wallet=conn.execute('SELECT balance FROM wallets WHERE user_id=?',(call.from_user.id,)).fetchone()
-                    if method=='WALLET' and (int(wallet['balance']) if wallet else 0)<TOOLS_VIP_PRICE_IDR:raise ValueError('Saldo tidak cukup. Isi saldo atau pilih QRIS Otomatis.')
+                    if method=='WALLET' and (int(wallet['balance']) if wallet else 0)<price:raise ValueError('Saldo tidak cukup. Isi saldo atau pilih QRIS Otomatis.')
                     product_id,variant_id=tools_vip_catalog(conn)
                     stamp=datetime.now().isoformat(timespec='seconds')
                     order_id=conn.execute('''INSERT INTO orders(user_id,username,product_id,variant_id,qty,unit_price,total,
                         status,payment_method,payment_status,note,payment_total,stock_reserved,reserved_until,created_at)
                         VALUES(?,?,?,?,1,?,?,'pending',?,'unpaid','VIP /tools • 1 bulan',?,0,'',?)''',
-                        (call.from_user.id,call.from_user.username or '',product_id,variant_id,TOOLS_VIP_PRICE_IDR,TOOLS_VIP_PRICE_IDR,method,TOOLS_VIP_PRICE_IDR,stamp)).lastrowid
+                        (call.from_user.id,call.from_user.username or '',product_id,variant_id,price,price,method,price,stamp)).lastrowid
                     conn.execute("UPDATE tools_vip_purchases SET order_id=?,payment_method=?,state='PAYMENT_PENDING',updated_at=? WHERE id=?",(order_id,method,time.time(),purchase['id']))
                     if method=='WALLET':
-                        changed=conn.execute('UPDATE wallets SET balance=balance-?,updated_at=? WHERE user_id=? AND balance>=?',(TOOLS_VIP_PRICE_IDR,stamp,call.from_user.id,TOOLS_VIP_PRICE_IDR)).rowcount
+                        changed=conn.execute('UPDATE wallets SET balance=balance-?,updated_at=? WHERE user_id=? AND balance>=?',(price,stamp,call.from_user.id,price)).rowcount
                         if changed!=1:raise ValueError('Saldo tidak cukup. Saldo tidak berubah.')
                         balance=conn.execute('SELECT balance FROM wallets WHERE user_id=?',(call.from_user.id,)).fetchone()[0]
-                        conn.execute("INSERT INTO wallet_ledger(user_id,type,amount,balance_after,reference,note,created_at) VALUES(?,'PURCHASE',?,?,?,'VIP /tools • 1 bulan',?)",(call.from_user.id,-TOOLS_VIP_PRICE_IDR,balance,invoice(order_id),stamp))
+                        conn.execute("INSERT INTO wallet_ledger(user_id,type,amount,balance_after,reference,note,created_at) VALUES(?,'PURCHASE',?,?,?,'VIP /tools • 1 bulan',?)",(call.from_user.id,-price,balance,invoice(order_id),stamp))
                         conn.execute("UPDATE orders SET payment_status='paid',status='paid_pending_delivery',payment_verified_at=? WHERE id=?",(stamp,order_id))
-                        conn.execute("INSERT OR IGNORE INTO payment_events(entity_type,entity_id,event_type,amount,actor_id,detail,created_at) VALUES('order',?,'paid',?,?,'method=WALLET; vip=tools',?)",(order_id,TOOLS_VIP_PRICE_IDR,call.from_user.id,stamp))
+                        conn.execute("INSERT OR IGNORE INTO payment_events(entity_type,entity_id,event_type,amount,actor_id,detail,created_at) VALUES('order',?,'paid',?,?,'method=WALLET; vip=tools',?)",(order_id,price,call.from_user.id,stamp))
                         purchase=conn.execute('SELECT * FROM tools_vip_purchases WHERE id=?',(purchase['id'],)).fetchone()
                         order=conn.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
                         tools_vip_activate(conn,purchase,order)
-                    else:automatic_qris.for_native(_otp_sys.modules[__name__],'order',order_id,conn).reserve(conn,'order',order_id,call.from_user.id,TOOLS_VIP_PRICE_IDR)
+                    else:PAYINAJA_GATEWAY.reserve(conn,'order',order_id,call.from_user.id,price)
                     order=conn.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
                 conn.commit()
             except Exception:
@@ -18339,11 +18426,12 @@ async def user_tools_vip_purchase(call: CallbackQuery,state: FSMContext):
             await state.set_state(None)
             if method=='WALLET':await fulfill_order(order['id'],call.bot)
             else:
-                gateway=automatic_qris.for_native(_otp_sys.modules[__name__],'order',order['id'])
-                transaction=gateway.linked('order',order['id'])
-                gateway.bot=call.bot
-                await gateway.issue(transaction['id'])
-                await gateway.show_payment(call,transaction['id'])
+                transaction=PAYINAJA_GATEWAY.linked('order',order['id'])
+                PAYINAJA_GATEWAY.bot=call.bot
+                await PAYINAJA_GATEWAY.issue(transaction['id'])
+                await PAYINAJA_GATEWAY.show_payment(call,transaction['id'])
+    except ToolsVipPriceChanged:
+        return await render_tools_vip_menu(call,price_changed=True)
     except (ValueError,klikqris_gateway.GatewayError) as exc:
         text=str(exc) if isinstance(exc,ValueError) else 'QRIS Otomatis belum dapat diproses. Cek invoice VIP atau hubungi owner.'
         await safe_edit_or_answer(call,html.escape(text),reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='⬅️ VIP /tools',callback_data='utools:vip')]]),parse_mode='HTML')
@@ -18447,6 +18535,8 @@ async def render_tools_access_list(call: CallbackQuery, page: int=1, *, candidat
         if page>1:navigation.append(InlineKeyboardButton(text="⬅️",callback_data=f"toolsaccesspage:{page-1}"))
         if page<pages:navigation.append(InlineKeyboardButton(text="➡️",callback_data=f"toolsaccesspage:{page+1}"))
     if navigation:keyboard.append(navigation)
+    if not candidates and is_owner(call.from_user.id):
+        keyboard.append([InlineKeyboardButton(text="💰 Atur Harga Langganan",callback_data="toolsvipprice:menu")])
     keyboard.extend([
         [InlineKeyboardButton(text="➕ Tambah User dengan ID",callback_data="tools:access:add")],
         [InlineKeyboardButton(text="👤 Pilih User Bot",callback_data="toolsaccesscandidates:1")],
@@ -18458,6 +18548,105 @@ async def render_tools_access_list(call: CallbackQuery, page: int=1, *, candidat
           "VIP hanya berlaku pada /tools: Magic Link dan Rating Toko setelah apply sukses.")
     if not rows:text+="\n\nBelum ada user. Gunakan Tambah User dengan ID."
     await safe_edit_or_answer(call,text,reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard),parse_mode="HTML")
+
+
+class ToolsVipPriceState(StatesGroup):
+    amount=State()
+    confirm=State()
+
+
+async def close_tools_vip_price_edit(state: FSMContext):
+    data=await state.get_data()
+    data.pop("tools_vip_price_edit",None)
+    await state.set_state(None)
+    await state.set_data(data)
+
+
+def tools_vip_price_buttons(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label,callback_data='toolsvipprice:'+action) for label,action in row]
+        for row in rows
+    ])
+
+
+async def render_tools_vip_price(call):
+    text=("💰 <b>ATUR HARGA LANGGANAN</b>\n\n👑 <b>VIP /TOOLS</b>\n"
+          f"💵 Harga saat ini: <b>{rupiah(tools_vip_price())}</b>\n📅 Masa aktif: 1 Bulan\n\n"
+          "Harga ini berlaku untuk seluruh user yang membeli atau memperpanjang langganan VIP /tools.")
+    await safe_edit_or_answer(call,text,parse_mode="HTML",reply_markup=tools_vip_price_buttons(
+        [("✏️ Ubah Harga","edit")],[("⬅️ Kembali","back")]))
+
+
+@router.callback_query(F.data.startswith("toolsvipprice:"))
+async def owner_tools_vip_price(call: CallbackQuery,state: FSMContext):
+    if not await tools_cleanup_require_owner(call):return
+    action=call.data.split(":",1)[1]
+    current=await state.get_state()
+    if action in {"menu","back","edit"}:
+        if current is not None or get_owner_input_session(call.from_user.id) or get_setting("qris_upload_pending","0")=="1":
+            return await safe_callback_notice(call,"Selesaikan atau batalkan sesi yang sedang aktif.",show_alert=True)
+        await safe_callback_notice(call)
+        if action=="back":return await render_tools_access_list(call)
+        if action=="menu":return await render_tools_vip_price(call)
+        token=secrets.token_hex(8)
+        price=tools_vip_price()
+        await state.update_data(tools_vip_price_edit={"token":token,"previous":price})
+        await state.set_state(ToolsVipPriceState.amount)
+        text=("✏️ <b>UBAH HARGA LANGGANAN</b>\n\n"
+              f"💵 Harga saat ini: <b>{rupiah(price)}</b>\n\n"
+              "Silakan kirim harga langganan baru.\n\nContoh: <code>15000</code>")
+        return await safe_edit_or_answer(call,text,parse_mode="HTML",reply_markup=tools_vip_price_buttons(
+            [("❌ Batal","cancel:"+token)]))
+
+    data=await state.get_data()
+    edit=data.get("tools_vip_price_edit") or {}
+    token=edit.get("token")
+    saving=action==f"save:{token}" and current==ToolsVipPriceState.confirm.state
+    cancelling=action==f"cancel:{token}" and current in (ToolsVipPriceState.amount.state,ToolsVipPriceState.confirm.state)
+    if not token or not (saving or cancelling):
+        return await safe_callback_notice(call,"Sesi harga sudah tidak aktif.",show_alert=True)
+    notice=""
+    if saving:
+        previous,price=edit["previous"],edit["price"]
+        try:
+            save_tools_vip_price(call.from_user.id,previous,price)
+        except ValueError as exc:
+            notice=str(exc)
+        except sqlite3.Error:
+            logging.exception("VIP price update failed")
+            return await safe_callback_notice(call,"Harga belum tersimpan. Coba lagi.",show_alert=True)
+    await close_tools_vip_price_edit(state)
+    await safe_callback_notice(call,notice,show_alert=bool(notice))
+    if cancelling or notice:return await render_tools_vip_price(call)
+    text=("✅ <b>HARGA BERHASIL DIPERBARUI</b>\n\n"
+          f"💵 Harga sebelumnya: <b>{rupiah(previous)}</b>\n💰 Harga sekarang: <b>{rupiah(price)}</b>\n\n"
+          "Harga langganan VIP /tools telah diperbarui untuk seluruh user.")
+    await safe_edit_or_answer(call,text,parse_mode="HTML",reply_markup=tools_vip_price_buttons(
+        [("⬅️ Kembali","menu")]))
+
+
+@router.message(ToolsVipPriceState.amount,
+                lambda message: message.text is not None and not message.text.strip().startswith("/")
+                and message.text.strip() not in PRICE_SESSION_EXCLUDED_TEXTS)
+async def owner_tools_vip_price_input(message: Message,state: FSMContext):
+    if not is_owner(message.from_user.id) or message.chat.type!="private" or message.chat.id!=message.from_user.id:
+        return
+    edit=(await state.get_data()).get("tools_vip_price_edit")
+    if not edit or await state.get_state()!=ToolsVipPriceState.amount.state:return
+    raw=(message.text or "").strip()
+    cancel=("❌ Batal","cancel:"+edit["token"])
+    price=parse_rupiah_input(raw) if re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+",raw) else None
+    if not price or price>klikqris_gateway.MAX_AMOUNT:
+        return await message.answer("❌ Harga tidak valid. Kirim nominal positif seperti 15000 atau 15.000 "
+                                    f"(maksimal {rupiah(klikqris_gateway.MAX_AMOUNT)}).",
+                                    reply_markup=tools_vip_price_buttons([cancel]))
+    await state.update_data(tools_vip_price_edit={**edit,"price":price})
+    await state.set_state(ToolsVipPriceState.confirm)
+    text=("📋 <b>KONFIRMASI PERUBAHAN HARGA</b>\n\n"
+          f"💰 Harga lama: <b>{rupiah(edit['previous'])}</b>\n💵 Harga baru: <b>{rupiah(price)}</b>\n"
+          "📅 Masa aktif: 1 Bulan\n\nApakah yakin ingin mengubah harga langganan?")
+    await message.answer(text,parse_mode="HTML",reply_markup=tools_vip_price_buttons(
+        [("✅ Simpan","save:"+edit["token"]),cancel]))
 
 
 @router.callback_query((F.data == "tools:access") | F.data.startswith("toolsaccesspage:"))
@@ -18552,15 +18741,17 @@ def tools_user_success_flow(user_id: int, correlation_id: str=""):
 
 
 def tools_user_menu(user_id: int):
-    rows=[[InlineKeyboardButton(text='👑 Aktifkan VIP • Rp20.000 / bulan',callback_data='utools:vip')]]
-    if tools_user_allowed(user_id):
+    allowed=tools_user_allowed(user_id)
+    if allowed:
         rows=[
             [InlineKeyboardButton(text="📧 Mulai Aktivasi",callback_data="amman:menu")],
             [InlineKeyboardButton(text="📖 Panduan Login",callback_data="utools:login_guide"),
              InlineKeyboardButton(text="📊 Batas Penggunaan",callback_data="utools:limits")],
             [InlineKeyboardButton(text='👑 Kelola VIP',callback_data='utools:vip')],
         ]
-    manual_rating=AM_SERVICE_MANUAL.rating_entry(user_id) if tools_user_allowed(user_id) else None
+    else:
+        rows=[[InlineKeyboardButton(text=f'👑 Aktifkan VIP • {rupiah(tools_vip_price())} / bulan',callback_data='utools:vip')]]
+    manual_rating=AM_SERVICE_MANUAL.rating_entry(user_id) if allowed else None
     success=tools_user_success_flow(user_id)
     if manual_rating:
         rows.append([InlineKeyboardButton(text=manual_rating[0],callback_data=manual_rating[1])])
@@ -18603,7 +18794,7 @@ def tools_user_welcome_text(user_id: int = 0) -> str:
     title="✨ <b>ALIGHT MOTION PRO</b>\n<b>Aktivasi dengan email Anda</b>\n\n"
     if not tools_user_allowed(user_id):
         return (title+f"🔒 Akses: <b>{access}</b>\n\n"
-                f"VIP: <b>{rupiah(TOOLS_VIP_PRICE_IDR)} / bulan</b>\n"
+                f"VIP: <b>{rupiah(tools_vip_price())} / bulan</b>\n"
                 'Aktifkan VIP untuk mengirim Magic Link dan melakukan aktivasi melalui bot.\n'
                 'Pembayaran tersedia lewat saldo atau QRIS Otomatis.')
     return (title+f"👑 Akses: <b>{access}</b>\n\n"
@@ -18634,7 +18825,7 @@ async def require_tools_user(event, state: FSMContext) -> bool:
     if allowed:return True
     text=("Gunakan /tools di chat pribadi dengan bot." if not private else
           "🔒 Akses VIP /tools belum aktif atau sudah berakhir. "
-          "Buka /tools → VIP untuk membeli Rp20.000/bulan, atau hubungi owner.")
+          f"Buka /tools → VIP untuk membeli {rupiah(tools_vip_price())}/bulan, atau hubungi owner.")
     if private:
         data=await state.get_data()
         current=await state.get_state()
@@ -37277,7 +37468,8 @@ async def start_web_server(bot: Bot):
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
     app.router.add_post("/shopeepay/callback", shopeepay_callback)
-    app.router.add_post("/webhooks/klikqris", KLIKQRIS_GATEWAY.webhook)
+    if KLIKQRIS_GATEWAY.has_history():
+        app.router.add_post("/webhooks/klikqris", KLIKQRIS_GATEWAY.webhook)
     app.router.add_post("/webhooks/smscode/otp", OTP_STORE.webhook.handle)
     PARTNER_API.add_routes(app)
 
@@ -37335,7 +37527,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.71"
+EXPECTED_SOURCE_VERSION = "17.73"
 
 
 def source_integrity_self_test():
@@ -37465,8 +37657,9 @@ async def main():
     except Exception as exc:
         logging.warning("SOSMED worker startup failed: %s", type(exc).__name__)
 
-    for gateway in (KLIKQRIS_GATEWAY,PAYINAJA_GATEWAY):
+    for gateway in (PAYINAJA_GATEWAY,KLIKQRIS_GATEWAY):
         try:
+            if gateway is KLIKQRIS_GATEWAY and not gateway.has_history():continue
             background_tasks.extend(await gateway.start(bot))
         except Exception as exc:
             logging.warning("Automatic payment worker startup failed: %s",type(exc).__name__)
