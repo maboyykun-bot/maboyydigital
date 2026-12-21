@@ -238,8 +238,8 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.73"
-SCHEMA_VERSION = 207
+BOT_VERSION = "17.74"
+SCHEMA_VERSION = 208
 
 CHECKOUT_TERMS_SHORT = (
     "📜 <b>Syarat Singkat</b>\n"
@@ -1148,6 +1148,7 @@ def init_db():
     add_column_if_missing(conn,"tools_user_access","vip_expires_at","REAL DEFAULT NULL")
     add_column_if_missing(conn,"tools_user_access","vip_source","TEXT NOT NULL DEFAULT 'owner'")
     init_tools_vip_purchases(conn)
+    init_am_once(conn)
     # Read-only checker usage only: existing VIP, wallet and payment tables stay intact.
     cur.execute('''CREATE TABLE IF NOT EXISTS tools_mlbb_checks(
         id TEXT PRIMARY KEY, user_id INTEGER NOT NULL CHECK(user_id>0),
@@ -2532,6 +2533,7 @@ def inventory_integrity_v2(conn):
            WHERE o.status='completed'
              AND COALESCE(o.account_sent,0)=1
              AND COALESCE(o.payment_method,'')!='OWNER_FREE'
+             AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=o.id)
              AND NOT EXISTS(
                SELECT 1
                FROM products p
@@ -2639,7 +2641,7 @@ def smart_alert_signature(conn):
     paid_pending = int(conn.execute(
         """SELECT COUNT(*) AS n FROM orders
            WHERE payment_status='paid'
-             AND fulfillment_status!='delivered'"""
+             AND fulfillment_status NOT IN ('delivered','refunded')"""
     ).fetchone()["n"] or 0)
     failed_delivery = int(conn.execute(
         """SELECT COUNT(*) AS n FROM orders
@@ -3794,6 +3796,10 @@ async def fulfill_order(order_id: int, bot: Bot) -> bool:
 
 
 async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
+    once = am_once_order(order_id)
+    if once:
+        # Native payment enqueues the paid worker atomically. Never allocate stock.
+        return once['state'] == 'SUCCESS' and bool(once['delivered'])
     vip_result=await fulfill_tools_vip_order(order_id,bot)
     if vip_result is not None:return vip_result
     payment_receipts.queue(_otp_sys.modules[__name__], "order", order_id)
@@ -4368,6 +4374,7 @@ async def recover_stuck_orders(bot: Bot):
            WHERE payment_status='paid'
              AND fulfillment_status!='delivered'
              AND status!='cancelled'
+             AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=orders.id)
            ORDER BY id ASC"""
     ).fetchall()
     conn.close()
@@ -4564,12 +4571,12 @@ def user_order_visible_sql(alias: str = "o") -> str:
     p = f"{alias}." if alias else ""
     return f"""
         (
-            {p}status NOT IN ('completed','cancelled','expired')
+            {p}status NOT IN ('completed','cancelled','expired','refunded')
             AND COALESCE({p}payment_review_status,'')!='rejected'
         )
         OR (
             (
-                {p}status IN ('completed','cancelled','expired')
+                {p}status IN ('completed','cancelled','expired','refunded')
                 OR COALESCE({p}payment_review_status,'')='rejected'
             )
             AND COALESCE(
@@ -5126,6 +5133,7 @@ async def purge_stale_invoice_data():
                  AND status IN ('expired','cancelled')
                  AND (status!='expired' OR {timed_payment_sql()})
                  AND NOT EXISTS(SELECT 1 FROM tools_vip_purchases v WHERE v.order_id=orders.id)
+                 AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=orders.id)
                  AND payment_status!='paid'""",
             (cutoff,)
         ).fetchall()
@@ -5974,7 +5982,7 @@ async def run_system_self_test(bot: Bot):
         conn = db()
         stuck = conn.execute(
             """SELECT COUNT(*) AS n FROM orders
-               WHERE payment_status='paid' AND fulfillment_status!='delivered'"""
+               WHERE payment_status='paid' AND fulfillment_status NOT IN ('delivered','refunded')"""
         ).fetchone()["n"]
         mismatch = 0
         variants = conn.execute("SELECT id, stock FROM product_variants WHERE active=1").fetchall()
@@ -6002,7 +6010,7 @@ async def payment_health_report():
             "SELECT COUNT(*) AS n FROM orders WHERE payment_method IN ('QRIS','BANK_TRANSFER','BINANCE_PAY') AND payment_status='unpaid' AND status='pending'"
         ).fetchone()["n"],
         "paid_pending": conn.execute(
-            "SELECT COUNT(*) AS n FROM orders WHERE payment_status='paid' AND fulfillment_status!='delivered'"
+            "SELECT COUNT(*) AS n FROM orders WHERE payment_status='paid' AND fulfillment_status NOT IN ('delivered','refunded')"
         ).fetchone()["n"],
         "topup_pending": conn.execute(
             "SELECT COUNT(*) AS n FROM topups WHERE status='pending'"
@@ -8337,7 +8345,7 @@ def system_health_score():
         conn = db()
         negatives = int(conn.execute("SELECT COUNT(*) AS n FROM wallets WHERE balance<0").fetchone()["n"] or 0)
         pending_paid = int(conn.execute(
-            "SELECT COUNT(*) AS n FROM orders WHERE payment_status='paid' AND fulfillment_status!='delivered'"
+            "SELECT COUNT(*) AS n FROM orders WHERE payment_status='paid' AND fulfillment_status NOT IN ('delivered','refunded')"
         ).fetchone()["n"] or 0)
         stuck_processing = int(conn.execute(
             "SELECT COUNT(*) AS n FROM topups WHERE status='processing'"
@@ -8463,7 +8471,7 @@ async def launch_readiness_report(bot: Bot):
         paid_pending = int(conn.execute(
             """SELECT COUNT(*) AS n FROM orders
                WHERE payment_status='paid'
-                 AND fulfillment_status!='delivered'"""
+                 AND fulfillment_status NOT IN ('delivered','refunded')"""
         ).fetchone()["n"] or 0)
         send_failed = int(conn.execute(
             """SELECT COUNT(*) AS n FROM orders
@@ -9444,6 +9452,8 @@ def order_user_status_label(order) -> str:
     status=str(order["status"] or "")
     review_status=str(order["payment_review_status"] or "")
 
+    if status=="refunded" and fulfillment=="refunded":
+        return "✅ Refund ke saldo bot • " + rupiah(order["total"])
     if str(order["payment_method"] or "")=="OWNER_FREE":
         if status=="completed" and fulfillment=="delivered":
             return "🎁 OWNER FREE • Akun Terkirim"
@@ -11543,7 +11553,7 @@ class PurchaseRatingMiddleware(BaseMiddleware):
                 'usercancel:','topupcancel:','proofsubmit:','userproofback:','proofback:',
                 'resendorder:','loginproof:','usercomplaint:','usercomplaintcancel:',
                 'preorderdetail:','aqris:u:check:','aqris:u:qr:','aqris:u:cancel:',
-                'amman:view:','amman:resume:','amman:cancel:')) or value in {'my_orders','verify_join','contact_owner','amman:menu','amman:history','utools:limits'}
+                'amonce:status:','amonce:buy','amman:view:','amman:resume:','amman:cancel:')) or value in {'my_orders','verify_join','contact_owner','amman:menu','amman:history','utools:limits'}
             try:
                 if value.startswith(otp_smscode.PREFIX):
                     action,_=OTP_STORE.read_token(user,value[len(otp_smscode.PREFIX):])
@@ -12341,6 +12351,7 @@ def purge_paid_pending_orders(conn, product_id: int | None = None):
     where = """
         payment_status='paid'
         AND COALESCE(payment_method,'') NOT IN ('KLIKQRIS_AUTO','PAYINAJA_AUTO')
+        AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=orders.id)
         AND (
             fulfillment_status!='delivered'
             OR status='paid_pending_delivery'
@@ -12463,6 +12474,7 @@ def cleanup_data_counts():
                 """SELECT COUNT(*) AS n FROM orders
                    WHERE payment_status='paid'
                      AND COALESCE(payment_method,'') NOT IN ('KLIKQRIS_AUTO','PAYINAJA_AUTO')
+                     AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=orders.id)
                      AND (
                         fulfillment_status!='delivered'
                         OR status='paid_pending_delivery'
@@ -13375,7 +13387,7 @@ def product_is_available(product, now_ts: int | None = None) -> bool:
     if not product:
         return False
     try:
-        if product['product_type']=='tools_vip':return False
+        if product['product_type'] in {'tools_vip','tools_am_once'}:return False
     except (KeyError,IndexError,TypeError):pass
     try:
         return bool(int(product['active'] or 0)==1 and (
@@ -13858,7 +13870,7 @@ class OwnerAuditMiddleware(BaseMiddleware):
 
         if user_id and is_owner(user_id):
             # A navigation callback ends the previous custom-price input flow.
-            vip_price_action=callback_data.startswith("toolsvipprice:")
+            vip_price_action=callback_data.startswith(("toolsvipprice:", "amonce:"))
             if not vip_price_action and callback_data not in {"", "noop", "newprodprice:custom", "addvariantprice:custom"}:
                 try:
                     session=get_owner_input_session(user_id)
@@ -13924,6 +13936,7 @@ def shopping_navigation_states() -> set:
         *(item.state for item in bank_accounts.BankState.__all_states__),
         *(item.state for item in CekMLBBState.__all_states__),
         ToolsVipPriceState.amount.state, ToolsVipPriceState.confirm.state,
+        AmOncePriceState.amount.state, AmOncePriceState.confirm.state,
         CheckoutState.waiting_note.state, CheckoutState.waiting_voucher.state,
         CheckoutState.waiting_payment_proof.state, CheckoutState.waiting_family_gmail.state,
         ReviewState.waiting_comment.state, LoginProofState.waiting_photo.state,
@@ -13937,6 +13950,8 @@ async def shopping_navigation_exit(user_id: int, state: FSMContext = None):
     if state is None:
         return
     current = await state.get_state()
+    if current in (AmOncePriceState.amount.state, AmOncePriceState.confirm.state):
+        return await am_once_exit(state)
     if current in (ToolsVipPriceState.amount.state, ToolsVipPriceState.confirm.state):
         return await close_tools_vip_price_edit(state)
     if current is not None and current not in shopping_navigation_states():
@@ -16428,6 +16443,7 @@ def owner_tools_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🌐 " + tools_legacy_website_name(), callback_data="tools:legacy_menu")],
         [InlineKeyboardButton(text="🌐 am-api-service.vercel.app", callback_data="amnew:menu")],
+        [InlineKeyboardButton(text="💰 Harga AM Sekali Klik", callback_data="amonce:admin:menu")],
         [InlineKeyboardButton(text="📬 Temp Mail",callback_data="tools:tempmail"),
          InlineKeyboardButton(text="👑 VIP /tools",callback_data="tools:access")],
         [InlineKeyboardButton(text="📊 Status",callback_data="tools:summary")],
@@ -18078,6 +18094,598 @@ def update_tool_log(log_id: int, *, status: str,http_status: int=0,reference: st
     conn.commit(); conn.close()
 
 
+# One paid activation per order. No stock, VIP entitlement or owner mailbox.
+AM_ONCE_PRICE = 'tools_am_once_price_idr'
+AM_ONCE_ENABLED = 'tools_am_once_enabled'
+AM_ONCE = am_service_gateway.PaidGateway(_otp_sys.modules[__name__], AM_SERVICE_GATEWAY.config)
+AM_ONCE_BACK = ('⬅️ Kembali', 'utools:home')
+AM_ONCE_UNAVAILABLE = ('⚠️ <b>LAYANAN SEMENTARA TERGANGGU</b>\n\n'
+                       'Aktivasi AM sedang tidak tersedia.\nSilakan coba kembali beberapa saat lagi.')
+
+
+def init_am_once(conn):
+    conn.execute('SAVEPOINT am_once_schema')
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS tools_am_once(
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL CHECK(user_id>0),
+            order_id INTEGER UNIQUE REFERENCES orders(id), price_idr INTEGER NOT NULL CHECK(price_idr>0),
+            method TEXT, fee_idr INTEGER NOT NULL DEFAULT 0, total_idr INTEGER,
+            payment_status TEXT NOT NULL DEFAULT 'unpaid', paid_at REAL,
+            state TEXT NOT NULL DEFAULT 'QUOTED', job TEXT,
+            refund_idr INTEGER NOT NULL DEFAULT 0 CHECK(refund_idr IN (0,price_idr)), refunded_at REAL,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL, due REAL NOT NULL DEFAULT 0,
+            lease TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
+            message_id INTEGER NOT NULL DEFAULT 0, shown TEXT NOT NULL DEFAULT '',
+            alerted INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0,
+            CHECK((state='REFUNDED')=(refund_idr>0)))""")
+        conn.execute("CREATE INDEX IF NOT EXISTS am_once_buyer ON tools_am_once(user_id,created_at)")
+        conn.execute("""CREATE INDEX IF NOT EXISTS am_once_due ON tools_am_once(due)
+            WHERE payment_status='paid' AND delivered=0""")
+        # Snapshot the actual PayinAja amount and enqueue within the same
+        # transaction as native settlement, including a reconciled late payment.
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS am_once_payment
+            AFTER UPDATE OF payment_total,payment_status,status ON orders
+            WHEN EXISTS(SELECT 1 FROM tools_am_once WHERE order_id=NEW.id AND payment_status!='paid')
+            BEGIN
+              UPDATE tools_am_once SET payment_status=NEW.payment_status,
+                total_idr=NEW.payment_total,fee_idr=NEW.payment_total-price_idr,
+                paid_at=CASE WHEN NEW.payment_status='paid' THEN CAST(strftime('%s','now') AS REAL) END,
+                state=CASE WHEN NEW.payment_status='paid' THEN 'PAID'
+                           WHEN NEW.status IN ('cancelled','expired','rejected') THEN upper(NEW.status)
+                           ELSE 'PENDING_PAYMENT' END
+                WHERE order_id=NEW.id AND user_id=NEW.user_id AND method=NEW.payment_method;
+            END""")
+        conn.execute('RELEASE am_once_schema')
+    except Exception:
+        conn.execute('ROLLBACK TO am_once_schema')
+        conn.execute('RELEASE am_once_schema')
+        raise
+
+
+def am_once_settings(conn):
+    raw = get_setting(AM_ONCE_PRICE, '0', conn=conn)
+    price = int(raw) if re.fullmatch('[0-9]{1,13}', raw) else 0
+    if price > klikqris_gateway.MAX_AMOUNT:
+        price = 0
+    return price, bool(price and get_setting(AM_ONCE_ENABLED, '0', conn=conn) == '1')
+
+
+def am_once_ready(conn):
+    # Share observed outages with the owner/manual service without probing a
+    # paid endpoint or changing either of those flows.
+    since = (datetime.now(timezone.utc) - timedelta(seconds=60)).replace(tzinfo=None).isoformat(timespec='seconds')
+    unavailable = conn.execute("""SELECT 1 FROM tool_provider_requests
+        WHERE owner_id=? AND created_at>=? AND method='AM_SERVICE_POST'
+        AND (http_status IN (401,403,404,429) OR http_status>=500) LIMIT 1""", (ADMIN_ID, since)).fetchone()
+    return (ADMIN_ID > 0 and TEMPMAIL_ENABLED and AM_ONCE.configured()
+            and not unavailable
+            and _TEMP_MAIL_GRABMAIL_RATE_UNTIL <= time.monotonic()
+            and float(get_setting('tools_am_once_pause_until', '0', conn=conn)) <= time.time())
+
+
+def am_once_order(order_id):
+    with AM_ONCE._connection() as conn:
+        return conn.execute('SELECT * FROM tools_am_once WHERE order_id=?', (order_id,)).fetchone()
+
+
+def am_once_paid(conn, row):
+    order = conn.execute('SELECT * FROM orders WHERE id=?', (row['order_id'],)).fetchone()
+    if (not order or row['payment_status'] != 'paid' or order['payment_status'] != 'paid'
+            or order['status'] != 'paid_pending_delivery' or order['qty'] != 1
+            or row['user_id'] != order['user_id'] or row['method'] != order['payment_method']
+            or row['price_idr'] != order['total'] or row['price_idr'] != order['unit_price']
+            or row['total_idr'] != order['payment_total'] or row['fee_idr'] < 0
+            or row['total_idr'] != row['price_idr'] + row['fee_idr'] or row['refund_idr']):
+        return False
+    if row['method'] == 'WALLET':
+        return row['fee_idr'] == 0 and bool(conn.execute("""SELECT 1 FROM wallet_ledger
+            WHERE user_id=? AND type='PURCHASE' AND reference=? AND amount=?""",
+            (row['user_id'], invoice(order['id']), -row['price_idr'])).fetchone())
+    return (row['method'] == payinaja_gateway.METHOD
+            and PAYINAJA_GATEWAY.payment_authorized(conn, 'order', order['id'], settled=True))
+
+
+def am_once_create_order(conn, row, user, method):
+    price, uid = row['price_idr'], user.id
+    stamp = datetime.now().isoformat(timespec='seconds')
+    # Inactive service records only, following the existing VIP order model.
+    product = conn.execute("SELECT id FROM products WHERE product_type='tools_am_once' LIMIT 1").fetchone()
+    product_id = product[0] if product else conn.execute("""INSERT INTO products
+        (name,description,price,stock,active,product_type,fulfillment_mode)
+        VALUES('Aktivasi AM Sekali Klik','Alight Motion Premium',?,0,0,'tools_am_once','ready')""",
+        (price,)).lastrowid
+    item = conn.execute("SELECT id FROM product_variants WHERE product_id=? AND code='__am_once__'",
+                        (product_id,)).fetchone()
+    variant_id = item[0] if item else conn.execute("""INSERT INTO product_variants(product_id,name,code,price,stock,active)
+        VALUES(?,'1 Akun','__am_once__',?,0,0)""", (product_id, price)).lastrowid
+    oid = conn.execute("""INSERT INTO orders(user_id,username,product_id,variant_id,qty,unit_price,total,
+        status,payment_method,payment_status,note,payment_total,stock_reserved,reserved_until,created_at)
+        VALUES(?,?,?,?,1,?,?,'pending',?,'unpaid','Aktivasi AM Sekali Klik',?,0,'',?)""",
+        (uid, user.username or '', product_id, variant_id, price, price, method, price, stamp)).lastrowid
+    changed = conn.execute("""UPDATE tools_am_once SET order_id=?,method=?,total_idr=?,
+        state='PENDING_PAYMENT',updated_at=? WHERE id=? AND user_id=? AND order_id IS NULL""",
+        (oid, method, price, time.time(), row['id'], uid)).rowcount
+    if changed != 1:
+        raise ValueError('ORDER_CHANGED')
+    if method == payinaja_gateway.METHOD:
+        PAYINAJA_GATEWAY.reserve(conn, 'order', oid, uid, price)
+        return
+    if method != 'WALLET' or conn.execute("""UPDATE wallets SET balance=balance-?,updated_at=?
+             WHERE user_id=? AND balance>=?""", (price, stamp, uid, price)).rowcount != 1:
+        raise ValueError('INSUFFICIENT_BALANCE')
+    balance = conn.execute('SELECT balance FROM wallets WHERE user_id=?', (uid,)).fetchone()[0]
+    conn.execute("""INSERT INTO wallet_ledger(user_id,type,amount,balance_after,reference,note,created_at)
+        VALUES(?,'PURCHASE',?,?,?,'Aktivasi AM Sekali Klik',?)""", (uid, -price, balance, invoice(oid), stamp))
+    conn.execute("""UPDATE orders SET payment_status='paid',status='paid_pending_delivery',
+        payment_verified_at=? WHERE id=?""", (stamp, oid))
+    conn.execute("""INSERT INTO payment_events(entity_type,entity_id,event_type,amount,actor_id,detail,created_at)
+        VALUES('order',?,'paid',?,?,'method=WALLET; am_once',?)""", (oid, price, uid, stamp))
+
+
+def am_once_failed(job):
+    # No refund on an ambiguous dispatch, including an interrupted verification.
+    if job['status'] != 'FAILED' or job['valid_until']:
+        return False
+    if job['mailbox_state'] == 'FAILED':
+        return job['send_state'] == job['verify_state'] == 'NEW'
+    return (job['code'] in {'REJECTED', 'INVALID_EMAIL', 'INVALID_MAGIC_LINK', 'AUTH', 'ENDPOINT_NOT_FOUND', 'HTTP'}
+            and job['http_status'] not in (408, 409, 425, 429, 499)
+            and (job['verify_state'] == 'FAILED'
+                 or (job['verify_state'] == 'NEW' and job['send_state'] == 'FAILED')))
+
+
+def am_once_refund(ident, token):
+    if not token:
+        return False
+    with AM_ONCE._connection(True) as conn:
+        row = conn.execute("""SELECT * FROM tools_am_once WHERE id=? AND lease=?
+            AND state='REFUND_PENDING' AND refunded_at IS NULL""", (ident, token)).fetchone()
+        if not row or not am_once_paid(conn, row) or not am_once_failed(AM_ONCE._load(conn, ident)):
+            return False
+        uid, value, oid = row['user_id'], row['price_idr'], row['order_id']
+        now, stamp = time.time(), datetime.now().isoformat(timespec='seconds')
+        conn.execute("""INSERT INTO wallets(user_id,balance,updated_at) VALUES(?,?,?)
+            ON CONFLICT(user_id) DO UPDATE SET balance=balance+excluded.balance,updated_at=excluded.updated_at""",
+            (uid, value, stamp))
+        balance = conn.execute('SELECT balance FROM wallets WHERE user_id=?', (uid,)).fetchone()[0]
+        conn.execute("""INSERT INTO wallet_ledger(user_id,type,amount,balance_after,reference,note,created_at)
+            VALUES(?,'REFUND',?,?,?,?,?)""", (uid, value, balance, 'AM-ONCE-' + ident,
+            'Refund Aktivasi AM • ' + invoice(oid), stamp))
+        conn.execute("""INSERT INTO payment_events(entity_type,entity_id,event_type,amount,actor_id,detail,created_at)
+            VALUES('order',?,'refund',?,?,'am_once wallet refund',?)""", (oid, value, uid, stamp))
+        conn.execute("""UPDATE tools_am_once SET state='REFUNDED',refund_idr=?,refunded_at=?,updated_at=?
+                     WHERE id=?""", (value, now, now, ident))
+        conn.execute("""UPDATE orders SET status='refunded',fulfillment_status='refunded',completed_at=?
+                        WHERE id=?""", (stamp, oid))
+        return True
+
+
+def am_once_keyboard(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row] for row in rows])
+
+
+class AmOncePriceState(StatesGroup):
+    amount = State()
+    confirm = State()
+
+
+async def am_once_exit(state):
+    data = await state.get_data()
+    data.pop('am_once_edit', None)
+    await state.set_state(None)
+    await state.set_data(data)
+
+
+async def am_once_admin_menu(call):
+    with AM_ONCE._connection() as conn:
+        price, enabled = am_once_settings(conn)
+    label = rupiah(price) if price else 'Belum diatur'
+    status = '🟢 Status: Aktif' if enabled else '🔴 Status: Nonaktif'
+    toggle = ('🔴 Nonaktifkan Fitur', 'amonce:admin:off') if enabled else ('🟢 Aktifkan Fitur', 'amonce:admin:on')
+    await safe_edit_or_answer(call, '⚙️ <b>PENGATURAN AM SEKALI KLIK</b>\n\n🎬 Alight Motion Premium\n\n'
+        f'💰 Harga saat ini: <b>{label}</b>\n📦 Harga per: 1 Aktivasi\n{status}\n\nHarga berlaku untuk seluruh user.',
+        parse_mode='HTML', reply_markup=am_once_keyboard([('✏️ Ubah Harga', 'amonce:admin:edit')],
+        [toggle], [('⬅️ Kembali', 'tools:home')]))
+
+
+@router.callback_query(F.data.startswith('amonce:admin:'))
+async def owner_am_once(call: CallbackQuery, state: FSMContext):
+    if not await tools_cleanup_require_owner(call):
+        return
+    action = call.data.split(':', 2)[2]
+    current = await state.get_state()
+    if action in ('menu', 'on', 'off', 'edit'):
+        if current or get_owner_input_session(call.from_user.id) or get_setting('qris_upload_pending', '0') == '1':
+            return await safe_callback_notice(call, 'Selesaikan atau batalkan sesi yang sedang aktif.', show_alert=True)
+        with AM_ONCE._connection(True) as conn:
+            price, enabled = am_once_settings(conn)
+            if action in ('on', 'off') and price:
+                set_setting(AM_ONCE_ENABLED, int(action == 'on'), conn=conn)
+                if action == 'off':
+                    conn.execute("UPDATE tools_am_once SET state='STALE' WHERE state IN ('QUOTED','CONFIRM')")
+        if action == 'on' and not price:
+            return await safe_callback_notice(call, 'Atur harga terlebih dahulu.', show_alert=True)
+        await safe_callback_notice(call)
+        if action != 'edit':
+            return await am_once_admin_menu(call)
+        token = secrets.token_hex(8)
+        await state.update_data(am_once_edit=dict(token=token, old=price))
+        await state.set_state(AmOncePriceState.amount)
+        label = rupiah(price) if price else 'Belum diatur'
+        return await safe_edit_or_answer(call, '✏️ <b>UBAH HARGA AKTIVASI AM</b>\n\n'
+            f'💰 Harga saat ini: <b>{label}</b>\n\nSilakan kirim harga baru untuk satu kali aktivasi AM.\n\nContoh: 3000',
+            parse_mode='HTML', reply_markup=am_once_keyboard([('❌ Batal', 'amonce:admin:cancel:' + token)]))
+    edit = (await state.get_data()).get('am_once_edit') or {}
+    token = edit.get('token')
+    if (not token or current not in (AmOncePriceState.amount.state, AmOncePriceState.confirm.state)
+            or action not in ('cancel:' + token, 'save:' + token)):
+        return await safe_callback_notice(call, 'Sesi sudah berakhir.', show_alert=True)
+    if action.startswith('cancel:'):
+        await am_once_exit(state)
+        await safe_callback_notice(call)
+        return await am_once_admin_menu(call)
+    price = edit.get('price')
+    if current != AmOncePriceState.confirm.state or type(price) is not int or not 0 < price <= klikqris_gateway.MAX_AMOUNT:
+        return await safe_callback_notice(call, 'Nominal belum valid.', show_alert=True)
+    with AM_ONCE._connection(True) as conn:
+        old, enabled = am_once_settings(conn)
+        if old == edit['old'] and old != price:
+            set_setting(AM_ONCE_PRICE, price, conn=conn)
+            if not old:
+                set_setting(AM_ONCE_ENABLED, 0, conn=conn)
+            conn.execute("UPDATE tools_am_once SET state='STALE' WHERE state IN ('QUOTED','CONFIRM')")
+    await am_once_exit(state)
+    if old != edit['old']:
+        return await safe_callback_notice(call, 'Harga sudah berubah. Periksa kembali.', show_alert=True)
+    await safe_callback_notice(call)
+    label = rupiah(old) if old else 'Belum diatur'
+    await safe_edit_or_answer(call, '✅ <b>HARGA BERHASIL DIPERBARUI</b>\n\n'
+        f'💰 Harga sebelumnya: {label}\n💵 Harga sekarang: <b>{rupiah(price)}</b>\n\n'
+        'Harga aktivasi telah diperbarui untuk seluruh user.'
+        + ('' if enabled else '\nTekan Kembali lalu Aktifkan Fitur untuk membuka pembelian.'),
+        parse_mode='HTML', reply_markup=am_once_keyboard([('⬅️ Kembali', 'amonce:admin:menu')]))
+
+
+@router.message(AmOncePriceState.amount, lambda message: message.text is not None
+                and not message.text.strip().startswith('/') and message.text.strip() not in PRICE_SESSION_EXCLUDED_TEXTS)
+async def owner_am_once_input(message: Message, state: FSMContext):
+    if not is_owner(message.from_user.id) or message.chat.type != 'private' or message.chat.id != message.from_user.id:
+        return
+    edit = (await state.get_data()).get('am_once_edit')
+    if not edit or await state.get_state() != AmOncePriceState.amount.state:
+        return
+    raw = message.text.strip()
+    price = parse_rupiah_input(raw) if len(raw) <= 24 and re.fullmatch(r'[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+', raw) else 0
+    cancel = ('❌ Batal', 'amonce:admin:cancel:' + edit['token'])
+    if not price or price > klikqris_gateway.MAX_AMOUNT:
+        return await message.answer('❌ Harga tidak valid. Kirim nominal positif seperti 2000 atau 2.000.',
+                                    reply_markup=am_once_keyboard([cancel]))
+    await state.update_data(am_once_edit={**edit, 'price': price})
+    await state.set_state(AmOncePriceState.confirm)
+    label = rupiah(edit['old']) if edit['old'] else 'Belum diatur'
+    await message.answer('📋 <b>KONFIRMASI PERUBAHAN HARGA</b>\n\n'
+        f'💵 Harga sebelumnya: {label}\n💰 Harga baru: <b>{rupiah(price)}</b>\n\nApakah yakin ingin menyimpan perubahan?',
+        parse_mode='HTML', reply_markup=am_once_keyboard([('✅ Simpan', 'amonce:admin:save:' + edit['token']), cancel]))
+
+
+def am_once_quote(uid):
+    with AM_ONCE._connection(True) as conn:
+        current = conn.execute("""SELECT * FROM tools_am_once WHERE user_id=? AND
+            (state='PENDING_PAYMENT' OR (payment_status='paid' AND delivered=0))
+            ORDER BY created_at DESC LIMIT 1""", (uid,)).fetchone()
+        if current:
+            return current
+        price, enabled = am_once_settings(conn)
+        if not enabled or not am_once_ready(conn):
+            return None
+        now = time.time()
+        current = conn.execute("""SELECT * FROM tools_am_once WHERE user_id=? AND
+            state IN ('QUOTED','CONFIRM') AND price_idr=? AND created_at>?""", (uid, price, now-300)).fetchone()
+        if current:
+            return current
+        conn.execute("""UPDATE tools_am_once SET state='STALE' WHERE user_id=?
+            AND state IN ('QUOTED','CONFIRM')""", (uid,))
+        ident = secrets.token_hex(8)
+        conn.execute("INSERT INTO tools_am_once(id,user_id,price_idr,created_at,updated_at) VALUES(?,?,?,?,?)",
+                     (ident, uid, price, now, now))
+        return conn.execute('SELECT * FROM tools_am_once WHERE id=?', (ident,)).fetchone()
+
+
+def am_once_result(row):
+    uid, status = row['user_id'], row['state']
+    if status == 'SUCCESS':
+        job = json.loads(row['job'])
+        if job['buyer'] != uid or job['order_id'] != row['order_id'] or job['id'] != row['id']:
+            raise ValueError('JOB_MISMATCH')
+        return AM_ONCE._success_view(job, AM_ONCE._mailbox(job))
+    if status == 'REFUNDED':
+        qris = row['method'] == payinaja_gateway.METHOD
+        method = 'QRIS Otomatis' if qris else 'Saldo Bot'
+        return ('✅ <b>REFUND BERHASIL</b>\n\nMohon maaf, aktivasi AM gagal diproses.\n\n'
+                f'🎬 Produk: Alight Motion Premium\n💳 Pembayaran: {method}\n'
+                f"💰 Dana dikembalikan: <b>{rupiah(row['refund_idr'])}</b>\n💵 Saldo sekarang: {rupiah(get_balance(uid))}\n\n"
+                'Dana telah masuk ke saldo bot kamu dan dapat langsung digunakan untuk transaksi berikutnya.'
+                + ('\n\nBiaya admin QRIS tidak termasuk pengembalian dana.' if qris else ''),
+                am_once_keyboard([('🔄 Aktivasi Lagi', 'amonce:buy')], [('💰 Cek Saldo', 'wallet')], [AM_ONCE_BACK]))
+    if status == 'REFUND_PENDING':
+        return ('⏳ Pembayaran berhasil. Aktivasi gagal dan pengembalian dana ke saldo bot sedang diproses.',
+                am_once_keyboard([('🔄 Cek Status', 'amonce:status:' + row['id'])], [AM_ONCE_BACK]))
+    if status == 'VERIFYING':
+        return ('⏳ <b>AKTIVASI SEDANG DIPERIKSA</b>\n\nPembayaran kamu telah berhasil.\n\n'
+                'Sistem sedang memeriksa hasil aktivasi secara otomatis.\n\n'
+                'Jika aktivasi gagal permanen, dana akan dikembalikan ke saldo bot kamu.\n\n'
+                'Mohon tunggu dan jangan melakukan pembayaran ulang.',
+                am_once_keyboard([('🔄 Cek Status', 'amonce:status:' + row['id'])], [AM_ONCE_BACK]))
+    stage = json.loads(row['job'])['stage'] if row['job'] else ''
+    detail = {'WAITING_MAIL': '📧 Menunggu email verifikasi...', 'VERIFYING': '🔄 Memverifikasi aktivasi Premium...',
+              'SENDING_LINK': '📧 Meminta email verifikasi...'}.get(stage, '📧 Menyiapkan email...')
+    return ('⏳ <b>MEMPROSES AKTIVASI AM</b>\n\n✅ Pembayaran berhasil\n' + detail +
+            '\n🔄 Memproses aktivasi Premium...\n\nMohon tunggu, proses berjalan otomatis.', None)
+
+
+async def am_once_present(call, text, *rows):
+    await safe_edit_or_answer(call, text, reply_markup=am_once_keyboard(*(rows or ([AM_ONCE_BACK],))), parse_mode='HTML')
+
+
+async def am_once_existing(call, row):
+    if row['user_id'] != call.from_user.id:
+        return
+    if row['state'] == 'PENDING_PAYMENT':
+        tx = PAYINAJA_GATEWAY.linked('order', row['order_id'])
+        if tx and tx['user_id'] == row['user_id']:
+            PAYINAJA_GATEWAY.bot = call.bot
+            if tx['state'] == 'NEW':
+                await PAYINAJA_GATEWAY.issue(tx['id'])
+            return await PAYINAJA_GATEWAY.show_payment(call, tx['id'])
+    elif row['payment_status'] == 'paid':
+        text, kb = am_once_result(row)
+        return await safe_edit_or_answer(call, text, reply_markup=kb, parse_mode='HTML', disable_web_page_preview=True)
+    await am_once_present(call, 'Invoice ini sudah tidak aktif. Buka kembali menu pembelian.', [('⚡ Aktivasi Lagi', 'amonce:buy')])
+
+
+async def am_once_menu(call, *, changed=False):
+    uid = call.from_user.id
+    row = am_once_quote(uid)
+    if not row:
+        return await am_once_present(call, AM_ONCE_UNAVAILABLE)
+    if row['order_id']:
+        return await am_once_existing(call, row)
+    prefix = '⚠️ Harga atau penawaran berubah. Periksa dan pilih kembali metode pembayaran.\n\n' if changed else ''
+    text = (prefix + '⚡ <b>AKTIVASI AM SEKALI KLIK</b>\n\n🎬 Alight Motion Premium\n\n'
+            f"💰 Harga: <b>{rupiah(row['price_idr'])}</b>\n📦 Jumlah: 1 Akun\n💳 Saldo Kamu: {rupiah(get_balance(uid))}\n\n"
+            '✅ Email otomatis\n✅ Verifikasi otomatis\n✅ Aktivasi Premium otomatis\n'
+            '✅ Mendapatkan link inbox\n✅ Hasil bisa langsung dibagikan\n\n'
+            'Cukup lakukan pembayaran dan tunggu hingga proses aktivasi selesai.\n\n'
+            '🛡️ <b>Garansi Saldo</b>\nJika aktivasi gagal permanen setelah pembayaran berhasil, harga produk otomatis '
+            'dikembalikan ke saldo bot kamu, termasuk pembayaran melalui QRIS. Biaya admin QRIS tidak termasuk refund.\n\n'
+            'Silakan pilih metode pembayaran.')
+    await am_once_present(call, text, [('💰 Bayar Saldo', 'amonce:wallet:' + row['id'])],
+                          [('⚡ QRIS Otomatis', 'amonce:qr:' + row['id'])], [AM_ONCE_BACK])
+
+
+def am_once_checkout(call, action, ident):
+    uid = call.from_user.id
+    with AM_ONCE._connection(True) as conn:
+        row = conn.execute("SELECT * FROM tools_am_once WHERE id=? AND user_id=?", (ident, uid)).fetchone()
+        if not row or row['order_id']:
+            return 'existing', row, 0
+        price, enabled = am_once_settings(conn)
+        if (row['state'] not in ('QUOTED', 'CONFIRM') or row['price_idr'] != price
+                or row['created_at'] <= time.time() - 300):
+            return 'stale', row, 0
+        if action == 'cancel':
+            conn.execute("UPDATE tools_am_once SET state='CANCELLED' WHERE id=?", (ident,))
+            return 'cancel', row, 0
+        if not enabled or not am_once_ready(conn):
+            return 'disabled', row, 0
+        wallet = conn.execute('SELECT balance FROM wallets WHERE user_id=?', (uid,)).fetchone()
+        balance = wallet[0] if wallet else 0
+        if action != 'qr' and balance < price:
+            return 'short', row, balance
+        if action == 'wallet':
+            conn.execute("UPDATE tools_am_once SET state='CONFIRM' WHERE id=?", (ident,))
+            return 'confirm', row, balance
+        if action == 'qr':
+            method = automatic_qris.active_method(_otp_sys.modules[__name__])
+            if method != payinaja_gateway.METHOD:
+                return 'disabled', row, 0
+        elif action == 'pay' and row['state'] == 'CONFIRM':
+            method = 'WALLET'
+        else:
+            return 'stale', row, 0
+        am_once_create_order(conn, row, call.from_user, method)
+        if method == 'WALLET':
+            conn.execute('UPDATE tools_am_once SET message_id=? WHERE id=?', (call.message.message_id, ident))
+        return 'existing', conn.execute('SELECT * FROM tools_am_once WHERE id=?', (ident,)).fetchone(), balance
+
+
+@router.callback_query(F.data.startswith('amonce:'))
+async def user_am_once(call: CallbackQuery):
+    if not await tools_vip_public_guard(call):
+        return
+    uid = call.from_user.id
+    await safe_callback_notice(call)
+    try:
+        if call.data == 'amonce:buy':
+            return await am_once_menu(call)
+        match = re.fullmatch(r'amonce:(wallet|qr|pay|cancel|status):([a-f0-9]{16})', call.data)
+        if not match:
+            return
+        action, ident = match.groups()
+        with AM_ONCE._connection() as conn:
+            row = conn.execute('SELECT * FROM tools_am_once WHERE id=? AND user_id=?', (ident, uid)).fetchone()
+        if not row:
+            return await am_once_present(call, 'Transaksi tidak ditemukan.')
+        if row['order_id']:
+            return await am_once_existing(call, row)
+        if action == 'status':
+            return await am_once_menu(call)
+        if action in ('qr', 'pay'):
+            if safe_mode_enabled() or maintenance_enabled():
+                return await am_once_present(call, AM_ONCE_UNAVAILABLE)
+            if not await is_channel_member(call.bot, uid):
+                return await am_once_present(call, 'Gabung channel toko terlebih dahulu.')
+            if not persistent_rate_limit(uid, 'am_once_purchase', limit=5, window_seconds=60)[0]:
+                return await am_once_present(call, 'Terlalu banyak percobaan. Silakan coba kembali sebentar lagi.')
+            if action == 'qr':
+                if row['state'] not in ('QUOTED','CONFIRM') or row['created_at'] <= time.time()-300:
+                    return await am_once_menu(call, changed=True)
+                if row['price_idr'] < 500:
+                    return await am_once_present(call, 'Minimum QRIS Rp500. Pilih pembayaran saldo.', [('💰 Bayar Saldo', 'amonce:wallet:' + ident)])
+                if not automatic_qris.available(_otp_sys.modules[__name__]):
+                    return await am_once_present(call, 'QRIS Otomatis belum tersedia. Pilih pembayaran saldo.',
+                                                 [('💰 Bayar Saldo', 'amonce:wallet:' + ident)], [AM_ONCE_BACK])
+                await PAYINAJA_GATEWAY.ensure_profile()
+        async with purchase_lock(uid):
+            result, row, balance = am_once_checkout(call, action, ident)
+        if result == 'disabled':
+            return await am_once_present(call, AM_ONCE_UNAVAILABLE)
+        if result in ('stale', 'cancel'):
+            return await am_once_menu(call, changed=result == 'stale')
+        if result == 'existing':
+            return await am_once_existing(call, row)
+        price = row['price_idr']
+        if result == 'short':
+            return await am_once_present(call, '❌ <b>SALDO TIDAK MENCUKUPI</b>\n\n'
+                f'💰 Harga: {rupiah(price)}\n💳 Saldo Kamu: {rupiah(balance)}\n📉 Kekurangan: {rupiah(price-balance)}'
+                '\n\nSilakan isi saldo terlebih dahulu.', [('💳 Isi Saldo', 'wallet:topup')],
+                [('⚡ QRIS Otomatis', 'amonce:qr:' + ident)], [('⬅️ Kembali', 'amonce:buy')])
+        await am_once_present(call, '📋 <b>KONFIRMASI PEMBELIAN</b>\n\n🎬 Produk: Aktivasi AM Sekali Klik\n📦 Jumlah: 1 Akun\n'
+            f'💰 Harga: {rupiah(price)}\n💳 Saldo: {rupiah(balance)}\n💵 Sisa saldo: {rupiah(balance-price)}\n\n'
+            '🛡️ Jika aktivasi gagal permanen, saldo otomatis dikembalikan.\n\nApakah kamu yakin ingin melanjutkan?',
+            [('✅ Bayar & Aktivasi', 'amonce:pay:' + ident)], [('❌ Batal', 'amonce:cancel:' + ident)])
+    except (sqlite3.Error, ValueError, klikqris_gateway.GatewayError) as exc:
+        logging.warning('AM once checkout deferred: %s', type(exc).__name__)
+        await am_once_present(call, 'Transaksi belum dapat dipastikan. Periksa kembali sebelum membayar ulang.',
+                              [('🔄 Cek Status', 'amonce:buy')], [AM_ONCE_BACK])
+
+
+def am_once_claim():
+    now, token = time.time(), secrets.token_hex(12)
+    with AM_ONCE._connection(True) as conn:
+        row = conn.execute("""SELECT * FROM tools_am_once WHERE payment_status='paid'
+            AND delivered=0 AND due<=? AND lease_until<=? ORDER BY due,paid_at LIMIT 1""", (now, now)).fetchone()
+        if not row:
+            return None
+        ident = row['id']
+        if row['state'] not in ('SUCCESS', 'REFUNDED') and not am_once_paid(conn, row):
+            conn.execute('UPDATE tools_am_once SET due=? WHERE id=?', (now+60, ident))
+            logging.warning('AM once payment proof pending order=%s', row['order_id'])
+            return None
+        conn.execute('UPDATE tools_am_once SET lease=?,lease_until=? WHERE id=?',
+                     (token, now + AM_ONCE.work_budget() + 120, ident))
+        if row['state'] == 'PAID':
+            conn.execute("UPDATE tools_am_once SET state='PROCESSING' WHERE id=?", (ident,))
+            AM_ONCE.bind(conn, row)
+        return conn.execute('SELECT * FROM tools_am_once WHERE id=?', (ident,)).fetchone()
+
+
+async def am_once_publish(bot, row):
+    text, keyboard = am_once_result(row)
+    uid, mid = row['user_id'], row['message_id']
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if row['shown'] == digest:
+        return
+    options = dict(chat_id=uid, text=text, reply_markup=keyboard, parse_mode='HTML', disable_web_page_preview=True)
+    if mid:
+        try:
+            await asyncio.wait_for(bot.edit_message_text(message_id=mid, **options), 10)
+        except TelegramBadRequest as exc:
+            error = str(exc).lower()
+            if 'message to edit not found' in error or "can't be edited" in error or 'no text' in error:
+                mid = 0
+            elif 'message is not modified' not in error:
+                raise
+    if not mid:
+        mid = (await asyncio.wait_for(bot.send_message(**options), 10)).message_id
+    final = row['state'] in ('SUCCESS', 'REFUNDED')
+    with AM_ONCE._connection(True) as conn:
+        changed = conn.execute("""UPDATE tools_am_once SET message_id=?,shown=?,delivered=?,updated_at=?
+            WHERE id=? AND state=? AND lease=?""",
+            (mid, digest, int(final), time.time(), row['id'], row['state'], row['lease'])).rowcount
+        if changed and row['state'] == 'SUCCESS':
+            conn.execute("""UPDATE orders SET status='completed',fulfillment_status='delivered',account_sent=1,
+                completed_at=?,delivery_text='Aktivasi AM Sekali Klik berhasil.'
+                WHERE id=? AND payment_status='paid' AND status='paid_pending_delivery'""",
+                (datetime.now().isoformat(timespec='seconds'), row['order_id']))
+    if final and row['state'] == 'SUCCESS':
+        payment_receipts.queue(_otp_sys.modules[__name__], 'order', row['order_id'])
+
+
+async def am_once_tick(bot):
+    row = am_once_claim()
+    if not row:
+        return False
+    ident, token = row['id'], row['lease']
+    due = time.time() + 15
+    try:
+        if row['state'] in ('PROCESSING', 'VERIFYING'):
+            try:
+                await am_once_publish(bot, row)
+            except Exception as exc:
+                logging.warning('AM once progress deferred: %s', type(exc).__name__)
+            job = await AM_ONCE.process(ADMIN_ID, ident)
+            now = time.time()
+            elapsed = now - row['paid_at']
+            if job['status'] == 'PREMIUM_ACTIVE' and job['verify_state'] == 'DONE' and job['valid_until']:
+                status = 'SUCCESS'
+            elif am_once_failed(job):
+                status = 'REFUND_PENDING'
+            elif job['code'] or job['status'] in am_service_gateway.TERMINAL or elapsed >= 90:
+                status = 'VERIFYING'
+            else:
+                status = 'PROCESSING'
+            with AM_ONCE._connection(True) as conn:
+                changed = conn.execute("""UPDATE tools_am_once SET state=?,updated_at=?
+                    WHERE id=? AND lease=? AND state IN ('PROCESSING','VERIFYING')""",
+                    (status, now, ident, token)).rowcount
+                if not changed:
+                    return True
+            if status == 'VERIFYING':
+                terminal = job['status'] in am_service_gateway.TERMINAL
+                if not row['alerted'] and (terminal or elapsed >= 300):
+                    await asyncio.wait_for(bot.send_message(ADMIN_ID,
+                        f"⚠️ Periksa aktivasi AM {invoice(row['order_id'])}\nReferensi: {ident}\n"
+                        f"Email: {job['address']}\nStatus: {job['code'] or 'WAITING'}\n"
+                        "Pembayaran berhasil. Hasil belum pasti. Jangan ulangi aktivasi atau refund."), 10)
+                    with AM_ONCE._connection(True) as conn:
+                        conn.execute('UPDATE tools_am_once SET alerted=1 WHERE id=? AND lease=?', (ident, token))
+                # There is no read-only verification API. Re-read the same job,
+                # never resubmit a verify POST with an unknown outcome.
+                due = now + (300 if terminal else 15)
+            elif status == 'PROCESSING':
+                due = max(now+3, job['retry_at'])
+        row = am_once_order(row['order_id'])
+        if row['lease'] != token:
+            return True
+        if row['state'] == 'REFUND_PENDING':
+            if not am_once_refund(ident, token):
+                return True
+            row = am_once_order(row['order_id'])
+        await am_once_publish(bot, row)
+        if row['state'] == 'REFUNDED' and row['method'] == payinaja_gateway.METHOD:
+            await payinaja_order_notice(bot, row['order_id'], 'confirmed')
+    except Exception as exc:
+        due = time.time() + max(15, getattr(exc, 'retry_after', 0) or 0)
+        logging.warning('AM once retry order=%s type=%s', row['order_id'], type(exc).__name__)
+    finally:
+        with AM_ONCE._connection(True) as conn:
+            conn.execute("""UPDATE tools_am_once SET lease='',lease_until=0,due=? WHERE id=? AND lease=?""",
+                         (due, ident, token))
+    return True
+
+
+async def am_once_worker(bot):
+    while True:
+        try:
+            if await am_once_tick(bot):
+                continue
+        except Exception as exc:
+            logging.warning('AM once recovery deferred: %s', type(exc).__name__)
+        await asyncio.sleep(3)
+
+
 TOOLS_VIP_PRICE_KEY="tools_vip_price_idr"
 TOOLS_VIP_PRICE_IDR=20000  # Default only
 TOOLS_VIP_QUOTE_SECONDS=300
@@ -18751,6 +19359,7 @@ def tools_user_menu(user_id: int):
         ]
     else:
         rows=[[InlineKeyboardButton(text=f'👑 Aktifkan VIP • {rupiah(tools_vip_price())} / bulan',callback_data='utools:vip')]]
+    rows.insert(0, [InlineKeyboardButton(text="⚡ Aktivasi AM Sekali Klik",callback_data="amonce:buy")])
     manual_rating=AM_SERVICE_MANUAL.rating_entry(user_id) if allowed else None
     success=tools_user_success_flow(user_id)
     if manual_rating:
@@ -18791,7 +19400,8 @@ async def tools_message_action(message, data):
 
 def tools_user_welcome_text(user_id: int = 0) -> str:
     access=html.escape(tools_vip_status_text(user_id))
-    title="✨ <b>ALIGHT MOTION PRO</b>\n<b>Aktivasi dengan email Anda</b>\n\n"
+    title=("✨ <b>ALIGHT MOTION PRO</b>\n"
+           "⚡ Sekali Klik • Bayar per aktivasi, email otomatis tanpa VIP.\n\n<b>Aktivasi dengan email Anda</b>\n\n")
     if not tools_user_allowed(user_id):
         return (title+f"🔒 Akses: <b>{access}</b>\n\n"
                 f"VIP: <b>{rupiah(tools_vip_price())} / bulan</b>\n"
@@ -25132,6 +25742,7 @@ async def render_user_history_page(call, page: int = 1, state: FSMContext = None
             "cancelled":"❌",
             "payment_error":"⚠️",
             "paid_pending_delivery":"💰",
+            "refunded":"↩️",
         }
 
         for row in rows:
@@ -25221,6 +25832,12 @@ async def history_latest(call: CallbackQuery, state: FSMContext = None):
         return await call.answer("Belum ada riwayat transaksi.",show_alert=True)
 
     try:
+        once = am_once_order(order['id'])
+        if once and once['user_id'] == call.from_user.id and once['payment_status'] == 'paid':
+            if not await tools_vip_public_guard(call):
+                return
+            await safe_callback_notice(call)
+            return await am_once_existing(call, once)
         text=order_detail_text(order)
         keyboard=order_detail_keyboard(order)
         await shopping_navigation_exit(call.from_user.id,state)
@@ -25259,7 +25876,7 @@ async def user_order_detail(call: CallbackQuery, state: FSMContext = None):
         return await call.answer("Pesanan tidak ditemukan.",show_alert=True)
 
     is_final=(
-        order["status"] in {"completed","cancelled","expired"}
+        order["status"] in {"completed","cancelled","expired","refunded"}
         or str(order["payment_review_status"] or "")=="rejected"
     )
     if is_final:
@@ -25282,6 +25899,12 @@ async def user_order_detail(call: CallbackQuery, state: FSMContext = None):
             )
 
     try:
+        once = am_once_order(order['id'])
+        if once and once['user_id'] == call.from_user.id and once['payment_status'] == 'paid':
+            if not await tools_vip_public_guard(call):
+                return
+            await safe_callback_notice(call)
+            return await am_once_existing(call, once)
         text=order_detail_text(order)
         keyboard=order_detail_keyboard(order)
         await shopping_navigation_exit(call.from_user.id,state)
@@ -25546,6 +26169,12 @@ async def resend_last_delivery(call: CallbackQuery, bot: Bot):
     if not order:
         return await call.answer("Belum ada akun yang bisa dikirim ulang.", show_alert=True)
 
+    once = am_once_order(order['id'])
+    if once:
+        if not await tools_vip_public_guard(call):
+            return
+        await safe_callback_notice(call)
+        return await am_once_existing(call, once)
     try:
         await send_delivery_payload(
             bot,
@@ -25584,6 +26213,12 @@ async def resend_order_delivery(call: CallbackQuery, bot: Bot):
         return await safe_callback_notice(call,"Pengiriman ulang tersedia setelah akun selesai dikirim.",show_alert=True)
     if not recent_action_allowed(f"resend:{call.from_user.id}:{order_id}",3):
         return await safe_callback_notice(call,"Sedang diproses. Jangan tekan dua kali.",show_alert=True)
+    once = am_once_order(order_id)
+    if once:
+        if not await tools_vip_public_guard(call):
+            return
+        await safe_callback_notice(call)
+        return await am_once_existing(call, once)
     await safe_callback_notice(call,"Mengirim ulang akun...")
     try:
         await send_delivery_payload(bot,call.from_user.id,order_id,order["delivery_text"])
@@ -27713,7 +28348,8 @@ async def owner_pending_orders(call: CallbackQuery):
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
            WHERE (
-                (o.payment_status='paid' AND o.fulfillment_status!='delivered')
+                (o.payment_status='paid' AND o.fulfillment_status!='delivered'
+                 AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=o.id))
                 OR
                 (o.payment_status!='paid' AND o.status IN ('pending','pending_payment','waiting_payment'))
            )
@@ -30561,7 +31197,7 @@ async def voucher_wizard_menu(event,state,page=1):
     if step=='product':
         conn=db()
         try:
-            where="active=1 AND COALESCE(product_type,'standard')!='tools_vip'"
+            where="active=1 AND COALESCE(product_type,'standard') NOT IN ('tools_vip','tools_am_once')"
             count=conn.execute('SELECT COUNT(*) FROM products WHERE '+where).fetchone()[0]
             pages=max(1,(count+7)//8);page=max(1,min(int(page),pages))
             rows=conn.execute('SELECT id,name FROM products WHERE '+where+f' ORDER BY {product_list_order_sql(conn)} LIMIT 8 OFFSET ?',((page-1)*8,)).fetchall()
@@ -30847,7 +31483,7 @@ async def owner_voucher_management(call: CallbackQuery,state: FSMContext):
             try:
                 row=conn.execute('SELECT code FROM vouchers WHERE id=?',(ident,)).fetchone()
                 if not row:raise ValueError('Voucher tidak ditemukan.')
-                where="active=1 AND COALESCE(product_type,'standard')!='tools_vip'"
+                where="active=1 AND COALESCE(product_type,'standard') NOT IN ('tools_vip','tools_am_once')"
                 count=conn.execute('SELECT COUNT(*) FROM products WHERE '+where).fetchone()[0];pages=max(1,(count+7)//8);page=min(page,pages)
                 products=conn.execute('SELECT id,name FROM products WHERE '+where+f' ORDER BY {product_list_order_sql(conn)} LIMIT 8 OFFSET ?',((page-1)*8,)).fetchall()
             finally:conn.close()
@@ -37527,7 +38163,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.73"
+EXPECTED_SOURCE_VERSION = "17.74"
 
 
 def source_integrity_self_test():
@@ -37640,6 +38276,7 @@ async def main():
         asyncio.create_task(periodic_safe_cleanup_loop(), name="periodic_safe_cleanup_loop"),
         asyncio.create_task(smart_owner_alert_loop(bot), name="smart_owner_alert_loop"),
         asyncio.create_task(purchase_rating_loop(bot), name="purchase_rating_prompts"),
+        asyncio.create_task(am_once_worker(bot), name="am_once_paid"),
     ]
     background_tasks.extend(PAYMENT_RECEIPTS.start(bot))
     try:
@@ -37715,6 +38352,10 @@ async def main():
             except Exception:
                 logging.warning("Automatic payment client cleanup failed.")
 
+        try:
+            await AM_ONCE.close()
+        except Exception:
+            logging.warning("AM once client cleanup failed.")
         try:
             await AM_SERVICE_GATEWAY.close()
         except Exception:

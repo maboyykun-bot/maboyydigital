@@ -425,7 +425,7 @@ class ReceiptService:
         # All selectors require durable confirmed payment state. Pending holds,
         # canceled invoices, failed purchases and unknown outcomes are excluded.
         return {
-            "order": "SELECT o.id AS entity_id FROM orders o WHERE o.payment_status='paid' AND o.payment_method!='OWNER_FREE' AND COALESCE(NULLIF(o.payment_total,0),o.total)>0 AND NOT EXISTS(SELECT 1 FROM tools_vip_purchases v WHERE v.order_id=o.id AND v.activated_at IS NULL)",
+            "order": "SELECT o.id AS entity_id FROM orders o WHERE o.payment_status='paid' AND o.payment_method!='OWNER_FREE' AND COALESCE(NULLIF(o.payment_total,0),o.total)>0 AND NOT EXISTS(SELECT 1 FROM tools_vip_purchases v WHERE v.order_id=o.id AND v.activated_at IS NULL) AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=o.id AND (a.state!='SUCCESS' OR a.delivered=0))",
             "topup": "SELECT t.id AS entity_id FROM topups t WHERE t.status='completed' AND NOT EXISTS(SELECT 1 FROM otp_payments p WHERE p.topup_id=t.id) AND NOT EXISTS(SELECT 1 FROM sosmed_payments p WHERE p.topup_id=t.id)",
             "otp_payment": "SELECT p.payment_id AS entity_id FROM otp_payments p WHERE p.paid_at IS NOT NULL",
             "otp_order": "SELECT o.id AS entity_id FROM otp_orders o JOIN otp_purchase_attempts a ON a.attempt_id=o.attempt_id WHERE a.state='CAPTURED' AND NOT EXISTS(SELECT 1 FROM otp_payments p WHERE p.attempt_id=o.attempt_id AND p.paid_at IS NOT NULL)",

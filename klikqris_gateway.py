@@ -36,7 +36,7 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from types import SimpleNamespace
 
 LABEL = '⚡ QRIS Otomatis'
-ADAPTER_VERSION = '17.73'
+ADAPTER_VERSION = '17.74'
 METHOD = 'KLIKQRIS_AUTO'
 PREFIX = 'aqris:'
 MAX_AMOUNT = 10**12

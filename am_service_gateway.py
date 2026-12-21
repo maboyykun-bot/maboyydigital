@@ -1,4 +1,4 @@
-"""Owner-only AM activation using existing Temp Mail and two service POSTs.
+"""Owner Auto Create and a separate worker for verified paid activations.
 
 Settings hold safe job metadata and durable, one-way dispatch claims. A callback
 ticket is the job ID, so replaying a Telegram button cannot create another job.
@@ -25,7 +25,7 @@ from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMa
 from am_service_client import BASE_URL, AMServiceClient, AMServiceConfig, AMServiceError, _magic_link
 
 
-ADAPTER_VERSION = '17.73'
+ADAPTER_VERSION = '17.74'
 JOB_PREFIX = 'amservice.job.'
 DUE_PREFIX = 'amservice.due.'
 VIEW_PREFIX = 'amservice.view.'
@@ -145,16 +145,20 @@ class Gateway:
             job = self._load(conn, ticket)
             if job:
                 return job if job['owner_id'] == int(owner) else None
-            provider = 'grabmail'
-            job = dict(id=ticket, owner_id=int(owner), fingerprint=self.fingerprint(),
-                       provider=provider, created_at=_stamp(), updated_at=_stamp(),
-                       status='WAITING', stage='CREATE_MAILBOX', code='', http_status=0,
-                       mailbox_id=0, mailbox_state='NEW', send_state='NEW', verify_state='NEW',
-                       magic_sent_at='', retry_at=0, lease_token='', lease_until=0,
-                       valid_until='', plan_name='', mail_checked_at='', mail_count=0,
-                       mail_candidate_count=0, mail_checked_details=0, mail_scan_code='')
+            job = self._draft(owner, ticket)
             self._save(conn, job)
             return job
+
+    def _draft(self, owner, ticket):
+        provider = 'grabmail'
+        job = dict(id=ticket, owner_id=int(owner), fingerprint=self.fingerprint(),
+                   provider=provider, created_at=_stamp(), updated_at=_stamp(),
+                   status='WAITING', stage='CREATE_MAILBOX', code='', http_status=0,
+                   mailbox_id=0, mailbox_state='NEW', send_state='NEW', verify_state='NEW',
+                   magic_sent_at='', retry_at=0, lease_token='', lease_until=0,
+                   valid_until='', plan_name='', mail_checked_at='', mail_count=0,
+                   mail_candidate_count=0, mail_checked_details=0, mail_scan_code='')
+        return job
 
     def _lease(self, owner, ident):
         with self._connection(True) as conn:
@@ -182,6 +186,15 @@ class Gateway:
             if current and current['lease_token'] == job['lease_token']:
                 current.update(lease_token='', lease_until=0)
                 self._save(conn, current)
+
+    async def _create_mailbox(self, job):
+        return await self.host.temp_mail_create_account(job['owner_id'], provider=job['provider'])
+
+    async def _inbox(self, job):
+        return await self.host.temp_mail_fetch_inbox(job['owner_id'], job['mailbox_id'])
+
+    async def _read(self, job, ident):
+        return await self.host.temp_mail_read_message(job['owner_id'], job['mailbox_id'], ident)
 
     def _mailbox(self, job):
         row = self.host.temp_mail_owned_row(job['owner_id'], job['mailbox_id'])
@@ -264,7 +277,7 @@ class Gateway:
 
     async def _find_link(self, job, email):
         """Use the existing mailbox APIs/extractor with strict AM ownership checks."""
-        inbox = await self.host.temp_mail_fetch_inbox(job['owner_id'], job['mailbox_id'])
+        inbox = await self._inbox(job)
         binding = inbox.get('mailbox') if isinstance(inbox, dict) else None
         if (not isinstance(binding, dict) or binding.get('id') != job['mailbox_id']
                 or binding.get('owner_id') != job['owner_id']
@@ -293,7 +306,7 @@ class Gateway:
                 break
             diagnostics['mail_candidate_count'] += 1
             try:
-                message = await self.host.temp_mail_read_message(job['owner_id'], job['mailbox_id'], ident)
+                message = await self._read(job, ident)
                 diagnostics['mail_checked_details'] += 1
                 if not self._candidate(message, job, email, detail=True):
                     diagnostics['mail_scan_code'] = 'DETAIL_MISMATCH'
@@ -423,7 +436,7 @@ class Gateway:
             if not allowed:
                 return self._change(job, status='WAITING', code='QUOTA', retry_at=time.time() + 60)
             job = self._change(job, mailbox_state='CLAIMED', status='RUNNING', stage='CREATE_MAILBOX')
-            mailbox = await self.host.temp_mail_create_account(job['owner_id'], provider=job['provider'])
+            mailbox = await self._create_mailbox(job)
             job = self._change(job, mailbox_id=int(mailbox['id']), mailbox_state='DONE')
         try:
             mailbox = self._mailbox(job)
@@ -959,6 +972,122 @@ class Gateway:
         self._permanent_targets.clear()
         self._bot = None
         await self.client.close()
+
+
+class PaidGateway(Gateway):
+    """Private worker only. Never register this instance with the owner router."""
+
+    def bind(self, conn, purchase):
+        # Called under the payment lock. The random address is committed before
+        # even the first Grabmail read. A restart always probes the same inbox.
+        job = self._draft(self.host.ADMIN_ID, purchase['id'])
+        job.update(address='mb' + secrets.token_hex(16) + '@grabmail.io',
+                   order_id=purchase['order_id'], buyer=purchase['user_id'])
+        self._save(conn, job)
+
+    @staticmethod
+    def _load(conn, ident):
+        row = conn.execute("SELECT job,order_id,user_id FROM tools_am_once WHERE id=?", (ident,)).fetchone()
+        if row and row['job']:
+            job = json.loads(row['job'])
+            if (job['id'] == ident and job['order_id'] == row['order_id']
+                    and job['buyer'] == row['user_id'] and job['provider'] == 'grabmail'):
+                return job
+            raise ValueError('JOB_MISMATCH')
+
+    def _save(self, conn, job):
+        # The original owner job queue cannot discover or dispatch these jobs.
+        job['plan_name'] = ''
+        changed = conn.execute("""UPDATE tools_am_once SET job=?,updated_at=?
+            WHERE id=? AND order_id=? AND user_id=? AND state IN ('PROCESSING','VERIFYING')
+            AND payment_status='paid' AND refund_idr=0""",
+            (json.dumps(job, separators=(',', ':')), time.time(), job['id'],
+             job['order_id'], job['buyer'])).rowcount
+        if changed != 1:
+            raise ValueError('INACTIVE_PURCHASE')
+        if job['code'] in {'AUTH', 'QUOTA', 'RATE_LIMIT', 'ENDPOINT_NOT_FOUND', 'LOCAL_ERROR',
+                           'INBOX_UNAVAILABLE', 'SEND_UNKNOWN', 'VERIFY_UNKNOWN', 'UNCONFIRMED',
+                           'HTTP', 'ACCOUNT_CHANGED', 'MAILBOX_MISMATCH', 'MAIL_WAIT_EXPIRED'}:
+            until = max(time.time() + 60, job['retry_at'])
+            previous = float(self.host.get_setting('tools_am_once_pause_until', '0', conn=conn))
+            self.host.set_setting('tools_am_once_pause_until', max(until, previous), conn=conn)
+
+    def _change(self, job, **values):
+        # Retry only the local write, never the provider operation.
+        persist = super()._change
+        return self.host.db_retry(lambda: persist(job, **values))
+
+    def _mailbox(self, job):
+        address = job['address']
+        if (not re.fullmatch(r'mb[a-f0-9]{32}@grabmail\.io', address)
+                or job['mailbox_id'] not in (0, job['order_id'])):
+            raise ValueError('MAILBOX_MISMATCH')
+        return dict(provider='grabmail', address=address, provider_account_id=address.split('@')[0],
+                    id=job['order_id'], owner_id=job['owner_id'], state='ready')
+
+    async def _create_mailbox(self, job):
+        mailbox = self._mailbox(job)
+        status, data = await self.host.temp_mail_grabmail_http('mailbox', mailbox['address'], limit=1)
+        if not 200 <= status < 300:
+            raise self.host.temp_mail_response_error(status)
+        items, _ = self.host.temp_mail_grabmail_validate_inbox(data, mailbox, limit=1)
+        if items or data['count']:
+            raise self.host.TempMailError('MAILBOX_MISMATCH', status=409)
+        return mailbox
+
+    async def _inbox(self, job):
+        return await self.host.temp_mail_grabmail_inbox_locked(self._mailbox(job), 1)
+
+    async def _read(self, job, ident):
+        return await self.host.temp_mail_grabmail_read_locked(self._mailbox(job), ident)
+
+    def _recover(self, job, *, code='LOCAL_ERROR', read_status=0):
+        if job['mailbox_state'] == 'CLAIMED' and job['send_state'] == 'NEW':
+            if read_status in (400, 404, 409, 410, 422):
+                return self._change(job, mailbox_state='FAILED', status='FAILED',
+                                    code='MAILBOX_MISMATCH', retry_at=0)
+            # Only an idempotent GET is repeated, never an activation POST.
+            delay = max(MAIL_RETRY_SECONDS, self.host._TEMP_MAIL_GRABMAIL_RATE_UNTIL - time.monotonic())
+            return self._change(job, mailbox_state='NEW', status='WAITING', code='INBOX_UNAVAILABLE',
+                                retry_at=time.time() + delay)
+        return super()._recover(job, code=code, read_status=read_status)
+
+    async def _post(self, job, email, *, link=None, deadline=None):
+        result = await super()._post(job, email, link=link, deadline=deadline)
+        # HTTP request timeouts and conflicts are not conclusive rejections.
+        if result['status'] == 'FAILED' and result['http_status'] in (408, 409, 425, 499):
+            return self._change(result, status='UNKNOWN', code='UNCONFIRMED')
+        return result
+
+    def _success_view(self, job, mailbox):
+        if (job['status'] != 'PREMIUM_ACTIVE' or job['verify_state'] != 'DONE'
+                or mailbox != self._mailbox(job)):
+            raise ValueError('UNCONFIRMED')
+        email = mailbox['address']
+        inbox = self.host.temp_mail_web_inbox_url(mailbox)
+        expires = datetime.fromisoformat(job['valid_until'].replace('Z', '+00:00'))
+        months = ('Januari Februari Maret April Mei Juni Juli Agustus September Oktober November Desember').split()
+        local = expires.astimezone(self.host.JAKARTA_TZ)
+        expiry = f'{local.day} {months[local.month-1]} {local.year}'
+        title = '🎬 ALIGHT MOTION PREMIUM'
+        text = ('✅ <b>AKTIVASI AM BERHASIL</b>\n\n<b>' + title + '</b>\n\n📧 Email: <code>'
+                + html.escape(email) + '</code>\n👑 Status: Premium Aktif\n📅 Berlaku sampai: ' + expiry
+                + '\n\n🔗 Link Inbox:\n' + html.escape(inbox)
+                + '\n\nEmail berhasil diverifikasi dan aktivasi Premium berhasil.\n\n'
+                '⚠️ Jaga link inbox karena siapa pun yang memilikinya dapat membaca email yang masuk.')
+        shared = f'{title}\n\n📧 Email: {email}\n📅 Berlaku sampai: {expiry}\n🔗 Inbox: {inbox}'
+        if len(shared.encode('utf-16-le')) > 512:
+            shared = f'AM Pro\nEmail: {email}\nInbox: {inbox}'
+        rows = []
+        for label, value in [('📋 Salin Email', email), ('🔗 Buka Kotak Masuk', None),
+                             ('📋 Salin Link Inbox', inbox), ('📤 Salin untuk Dibagikan', shared)]:
+            if value is None:
+                rows.append([InlineKeyboardButton(text=label, url=inbox)])
+            elif len(value.encode('utf-16-le')) <= 512:
+                rows.append([InlineKeyboardButton(text=label, copy_text=CopyTextButton(text=value))])
+        rows.extend([[InlineKeyboardButton(text='⚡ Aktivasi Lagi', callback_data='amonce:buy')],
+                     [InlineKeyboardButton(text='⬅️ Kembali', callback_data='utools:home')]])
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def register(router, gateway):

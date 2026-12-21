@@ -42,7 +42,7 @@ PREFIX = 'payi:'
 LABEL = '⚡ QRIS Otomatis'
 FINAL = {'SETTLED', 'SETTLED_BALANCE', 'FAILED', 'CANCELLED'}
 TX_PREFIX = 'payinaja.tx.'
-ADAPTER_VERSION = '17.73'
+ADAPTER_VERSION = '17.74'
 QR_BLOCKING_ERRORS = frozenset({'SCHEMA', 'MISMATCH', 'AUTH', 'ACCOUNT_CHANGED', 'DUPLICATE_REFERENCE'})
 DENIAL_LIMIT = 16384
 UPSTREAM_LIMIT = 16384
@@ -2175,12 +2175,19 @@ class Gateway:
                       SETTLED_BALANCE='Pembayaran masuk ke saldo', CANCELLED_LOCAL='Pembatalan diajukan; menunggu konfirmasi Payinaja',
                       CANCELLED='Dibatalkan', FAILED='Pembayaran gagal / kedaluwarsa', REVIEW='Perlu pemeriksaan owner')
         text = LABEL + ' • <b>MABOYY DIGITAL</b>\n🧾 ' + html.escape(invoice) + '\n'
+        once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' else None
+        if once:
+            text += '🎬 Aktivasi AM Sekali Klik • 1 Akun\n'
         text += ('💰 Nominal saldo: ' if row['purpose'] == 'topup' else '💵 Harga pesanan: ') + self.host.rupiah(row['amount']) + '\n'
         if row['total_amount'] is not None:
             adjustment = row['total_amount'] - row['amount']
             if adjustment:
                 text += 'Biaya QRIS: ' + self.host.rupiah(adjustment) + '\n'
             text += '<b>Total pembayaran: ' + self.host.rupiah(row['total_amount']) + '</b>\n'
+        if once and row['state'] == 'PENDING':
+            text += ('🛡️ Jika aktivasi gagal permanen, ' + self.host.rupiah(once['price_idr'])
+                     + ' otomatis masuk ke saldo bot kamu. Biaya admin QRIS tidak termasuk refund.\n'
+                       'Selesaikan pembayaran sebelum batas waktu berakhir.\n')
         text += '📌 Status: ' + states.get(row['state'], 'Sedang diperiksa') + '\n'
         if row['state'] == 'PENDING' and row['error'] not in {'', 'IMAGE'}:
             text += 'Verifikasi sedang dicoba ulang. Jika sudah membayar, jangan bayar lagi.\n'
@@ -2502,6 +2509,10 @@ class Gateway:
         """Payment and fulfillment are reported independently from native facts."""
         reference = html.escape(self.host.invoice(row['entity_id']))
         amount = html.escape(self.host.rupiah(row['total_amount']))
+        if native['fulfillment_status'] == 'refunded' and native['status'] == 'refunded':
+            return ('✅ <b>REFUND KE SALDO BOT</b>\n🎬 Aktivasi AM Sekali Klik\n🧾 Invoice: ' + reference
+                    + '\n💵 Total pembayaran: ' + amount + '\n💰 Dana dikembalikan: '
+                    + self.host.rupiah(native['total']) + '\nBiaya admin QRIS tidak termasuk refund.')
         if stage == 'completed':
             return ('✅ <b>PEMBAYARAN BERHASIL</b>\n📦 <b>PRODUK BERHASIL DIKIRIM</b>\n\n'
                     '🧾 Invoice: <b>' + reference + '</b>\n💰 Pembayaran: <b>LUNAS</b>\n'
@@ -2531,7 +2542,7 @@ class Gateway:
         retired = row.get('retention_done') or bool(receipt and receipt['status'] in {'ARCHIVING', 'ARCHIVED'})
         completed = (native['status'] == 'completed' and native['fulfillment_status'] == 'delivered'
                      and native['account_sent'] == 1)
-        if completed:
+        if completed or (native['status'] == 'refunded' and native['fulfillment_status'] == 'refunded'):
             stage = 'completed'
         elif stage == 'completed':
             return None
@@ -3043,13 +3054,16 @@ class Gateway:
             row = self.transaction(ident)
             if not self.paid_proof(row):
                 continue
-            if row['state'] == 'SETTLED_BALANCE':
+            once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' else None
+            refunded = once and once['state'] == 'REFUNDED'
+            if row['state'] == 'SETTLED_BALANCE' or refunded:
                 with self.connection(True) as conn:
                     current = self.transaction(ident, conn=conn)
-                    if now >= current.get('credited_at', now) + 3600:
+                    credited = once['refunded_at'] if refunded else current.get('credited_at', now)
+                    if now >= credited + 3600:
                         current.update(qris_cipher=None, qr_image_cipher=None, qr_source_cipher=None, retention_done=True)
                     else:
-                        current['cleanup_at'] = current['credited_at'] + 3600
+                        current['cleanup_at'] = credited + 3600
                     self.save(conn, current)
                 continue
             if not self.receipt_payment_confirmed(row):
