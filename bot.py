@@ -238,8 +238,8 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.76"
-SCHEMA_VERSION = 208
+BOT_VERSION = "17.77"
+SCHEMA_VERSION = 209
 
 CHECKOUT_TERMS_SHORT = (
     "📜 <b>Syarat Singkat</b>\n"
@@ -955,6 +955,17 @@ def init_db():
     """)
 
 
+    # Grants belong to the configured primary owner, never to the database alone.
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS owner_grants (
+            primary_id INTEGER NOT NULL CHECK(primary_id>0),
+            user_id INTEGER NOT NULL CHECK(user_id>0 AND user_id!=primary_id),
+            grant_id TEXT NOT NULL,
+            granted_at TEXT NOT NULL,
+            PRIMARY KEY(primary_id,user_id)
+        )
+    """)
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS owner_audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1610,8 +1621,30 @@ def rupiah(value: int) -> str:
     return f"Rp{value:,.0f}".replace(",", ".")
 
 
+def is_primary_owner(user_id: int) -> bool:
+    return type(user_id) is int and user_id > 0 and user_id == ADMIN_ID
+
+
 def is_owner(user_id: int) -> bool:
-    return bool(ADMIN_ID and user_id == ADMIN_ID)
+    if is_primary_owner(user_id):
+        return True
+    if not ADMIN_ID or type(user_id) is not int or not 0 < user_id <= 9223372036854775807:
+        return False
+    # Read the current grant on every authorization, including after revocation.
+    try:
+        conn = db()
+        try:
+            return conn.execute("SELECT 1 FROM owner_grants WHERE primary_id=? AND user_id=?",
+                                (ADMIN_ID, user_id)).fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def owner_qris_pending_key(user_id: int) -> str:
+    # Keep the primary owner's existing upload session on upgrade.
+    return "qris_upload_pending" if is_primary_owner(user_id) else f"qris_upload_pending:{user_id}"
 
 
 
@@ -11611,7 +11644,7 @@ def main_menu():
     return start_view_keyboard()
 
 
-def owner_menu():
+def owner_menu(actor_id: int = 0):
     kb = InlineKeyboardBuilder()
     kb.button(text="📦 Produk & Stok", callback_data="owner:menu_products")
     kb.button(text="🧾 Order", callback_data="owner:menu_orders")
@@ -11625,6 +11658,8 @@ def owner_menu():
     kb.button(text="📢 Notifikasi Transaksi", callback_data="owner:txn_channel")
     kb.button(text="🔑 API Bot", callback_data="owner:api:menu")
     kb.button(text="🏠 Menu User", callback_data="home")
+    if is_primary_owner(actor_id):
+        kb.button(text="👥 Kelola Owner", callback_data="owneraccess:list:1")
     kb.adjust(2)
     return kb.as_markup()
 
@@ -13312,7 +13347,7 @@ def bank_settings_menu():
 
 async def save_owner_qris_photo(message: Message, state: FSMContext, file_id: str):
     set_setting("qris_file_id", file_id)
-    set_setting("qris_upload_pending", "0")
+    set_setting(owner_qris_pending_key(message.from_user.id), "0")
     await state.clear()
 
     await message.answer_photo(
@@ -13875,7 +13910,7 @@ class OwnerAuditMiddleware(BaseMiddleware):
 
         if user_id and is_owner(user_id):
             # A navigation callback ends the previous custom-price input flow.
-            vip_price_action=callback_data.startswith(("toolsvipprice:", "amonce:"))
+            vip_price_action=callback_data.startswith(("toolsvipprice:", "amonce:", "owneraccess:"))
             if not vip_price_action and callback_data not in {"", "noop", "newprodprice:custom", "addvariantprice:custom"}:
                 try:
                     session=get_owner_input_session(user_id)
@@ -13887,7 +13922,7 @@ class OwnerAuditMiddleware(BaseMiddleware):
             # Any navigation away from QRIS upload clears the old image-upload flag.
             if not vip_price_action and callback_data != "owner:qris_set":
                 try:
-                    set_setting("qris_upload_pending","0")
+                    set_setting(owner_qris_pending_key(user_id),"0")
                 except Exception:
                     pass
 
@@ -13940,6 +13975,7 @@ def shopping_navigation_states() -> set:
         *(item.state for item in sosmed_ui.SosmedOrderState.__all_states__),
         *(item.state for item in bank_accounts.BankState.__all_states__),
         *(item.state for item in CekMLBBState.__all_states__),
+        OwnerAccessState.target.state, OwnerAccessState.confirm.state,
         ToolsVipPriceState.amount.state, ToolsVipPriceState.confirm.state,
         AmOncePriceState.amount.state, AmOncePriceState.confirm.state,
         CheckoutState.waiting_note.state, CheckoutState.waiting_voucher.state,
@@ -13955,6 +13991,8 @@ async def shopping_navigation_exit(user_id: int, state: FSMContext = None):
     if state is None:
         return
     current = await state.get_state()
+    if current in (OwnerAccessState.target.state, OwnerAccessState.confirm.state):
+        return await close_owner_access(state)
     if current in (AmOncePriceState.amount.state, AmOncePriceState.confirm.state):
         return await am_once_exit(state)
     if current in (ToolsVipPriceState.amount.state, ToolsVipPriceState.confirm.state):
@@ -18303,7 +18341,7 @@ async def owner_am_once(call: CallbackQuery, state: FSMContext):
     action = call.data.split(':', 2)[2]
     current = await state.get_state()
     if action in ('menu', 'on', 'off', 'edit'):
-        if current or get_owner_input_session(call.from_user.id) or get_setting('qris_upload_pending', '0') == '1':
+        if current or get_owner_input_session(call.from_user.id) or get_setting(owner_qris_pending_key(call.from_user.id), '0') == '1':
             return await safe_callback_notice(call, 'Selesaikan atau batalkan sesi yang sedang aktif.', show_alert=True)
         with AM_ONCE._connection(True) as conn:
             price, enabled = am_once_settings(conn)
@@ -19255,7 +19293,7 @@ async def owner_tools_vip_price(call: CallbackQuery,state: FSMContext):
     action=call.data.split(":",1)[1]
     current=await state.get_state()
     if action in {"menu","back","edit"}:
-        if current is not None or get_owner_input_session(call.from_user.id) or get_setting("qris_upload_pending","0")=="1":
+        if current is not None or get_owner_input_session(call.from_user.id) or get_setting(owner_qris_pending_key(call.from_user.id),"0")=="1":
             return await safe_callback_notice(call,"Selesaikan atau batalkan sesi yang sedang aktif.",show_alert=True)
         await safe_callback_notice(call)
         if action=="back":return await render_tools_access_list(call)
@@ -22650,12 +22688,226 @@ async def owner_tools_resume(call: CallbackQuery,state: FSMContext):
     await safe_callback_notice(call)
 
 
+class OwnerAccessState(StatesGroup):
+    target = State()
+    confirm = State()
+
+
+def owner_access_keyboard(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data="owneraccess:" + action)
+         for label, action in row] for row in rows
+    ])
+
+
+async def close_owner_access(state):
+    data = await state.get_data()
+    data.pop("owner_change", None)
+    await state.set_state(None)
+    await state.set_data(data)
+
+
+def owner_access_private(event):
+    chat = getattr(getattr(event, "message", None) or event, "chat", None)
+    uid = getattr(event.from_user, "id", None)
+    return (is_primary_owner(uid) and chat is not None
+            and str(chat.type) == "private" and chat.id == uid)
+
+
+def owner_access_label(uid, username):
+    name = "@" + html.escape(username) + " • " if username else ""
+    return f"{name}<code>{uid}</code>"
+
+
+async def render_owner_access(call, page):
+    conn = db()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM owner_grants WHERE primary_id=?", (ADMIN_ID,)).fetchone()[0]
+        pages = max(1, (total + 7) // 8)
+        page = min(page, pages)
+        users = conn.execute("""SELECT g.user_id,v.username FROM owner_grants g
+            LEFT JOIN verified_users v ON v.user_id=g.user_id
+            WHERE g.primary_id=? ORDER BY g.granted_at,g.user_id LIMIT 8 OFFSET ?""",
+            (ADMIN_ID, (page - 1) * 8)).fetchall()
+    finally:
+        conn.close()
+    lines = ["👥 <b>KELOLA OWNER</b>", "", f"👑 Owner utama • <code>{ADMIN_ID}</code>",
+             f"Owner tambahan • {total}", "",
+             "Hanya owner utama yang dapat menambah atau mencabut akses owner."]
+    rows = [[("➕ Tambah Owner", "add")]]
+    for user in users:
+        uid = user["user_id"]
+        name = f"@{user['username']} • {uid}" if user["username"] else str(uid)
+        rows.append([(f"➖ Cabut akses {name}", f"remove:{uid}")])
+    if pages > 1:
+        lines.append(f"Halaman {page} dari {pages}")
+        nav = []
+        if page > 1:
+            nav.append(("⬅️ Sebelumnya", f"list:{page-1}"))
+        if page < pages:
+            nav.append(("Berikutnya ➡️", f"list:{page+1}"))
+        rows.append(nav)
+    kb = owner_access_keyboard(*rows)
+    kb.inline_keyboard.append([InlineKeyboardButton(text="⬅️ Kembali", callback_data="owner:panel")])
+    await safe_edit_or_answer(call, "\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+def commit_owner_access(actor, change):
+    uid = change["uid"]
+    if (not is_primary_owner(actor) or change["actor"] != actor or type(uid) is not int
+            or not 0 < uid < 2**52 or uid == actor):
+        raise ValueError("Akun tidak valid.")
+    conn = db()
+    try:
+        begin_immediate_retry(conn)
+        stamp = datetime.now().isoformat(timespec="seconds")
+        if change["action"] == "add":
+            if conn.execute("SELECT 1 FROM user_security WHERE user_id=? AND blocked=1", (uid,)).fetchone():
+                raise ValueError("Pengguna diblokir. Buka blokir sebelum memberikan akses.")
+            changed = conn.execute("""INSERT INTO owner_grants(primary_id,user_id,grant_id,granted_at)
+                VALUES(?,?,?,?) ON CONFLICT(primary_id,user_id) DO NOTHING""",
+                (actor, uid, change["token"], stamp)).rowcount
+        elif change["action"] == "remove":
+            changed = conn.execute("""DELETE FROM owner_grants
+                WHERE primary_id=? AND user_id=? AND grant_id=?""", (actor, uid, change["grant"])).rowcount
+        else:
+            raise ValueError("Tindakan tidak valid.")
+        if changed != 1:
+            raise ValueError("Akses sudah berubah. Periksa kembali daftar owner.")
+        conn.execute("DELETE FROM settings WHERE key=?", (owner_qris_pending_key(uid),))
+        conn.execute("""INSERT INTO owner_audit_logs(owner_id,action,status,detail,created_at)
+            VALUES(?,?,'ok',?,?)""", (actor, "owner_access_" + change["action"], f"user_id={uid}", stamp))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+async def confirm_owner_access(event, state, uid, username, grant=None):
+    token = secrets.token_hex(12)
+    change = dict(actor=event.from_user.id, action="remove" if grant else "add",
+                  uid=uid, grant=grant, token=token, expires=time.time()+300)
+    await state.update_data(owner_change=change)
+    await state.set_state(OwnerAccessState.confirm)
+    identity = owner_access_label(uid, username)
+    if grant:
+        text = (f"📋 <b>CABUT AKSES OWNER</b>\n\n👤 {identity}\n\n"
+                "Cabut hak owner akun ini? Saldo dan VIP miliknya tetap tersimpan.")
+    else:
+        text = (f"📋 <b>KONFIRMASI TAMBAH OWNER</b>\n\n👤 {identity}\n\n"
+                "Akun ini akan mendapat akses panel owner, termasuk pengaturan pembayaran, "
+                "pengelolaan saldo, produk, dan /tools. Berikan akses hanya kepada orang tepercaya.")
+    label = "✅ Cabut Akses" if grant else "✅ Tambah Owner"
+    kb = owner_access_keyboard([(label, "save:"+token), ("❌ Batal", "cancel:"+token)])
+    if isinstance(event, CallbackQuery):
+        return await safe_edit_or_answer(event, text, parse_mode="HTML", reply_markup=kb)
+    await event.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("owneraccess:"))
+async def owner_access_callback(call: CallbackQuery, state: FSMContext):
+    if not owner_access_private(call):
+        return await safe_callback_notice(call, "Khusus owner utama di chat pribadi.", show_alert=True)
+    action = call.data.split(":", 1)[1]
+    current = await state.get_state()
+    active = current in (OwnerAccessState.target.state, OwnerAccessState.confirm.state)
+    change = (await state.get_data()).get("owner_change", {}) if active else {}
+    if active and change.get("expires", 0) <= time.time():
+        await close_owner_access(state)
+        current, change = None, {}
+    if action.startswith(("save:", "cancel:")):
+        verb, token = action.split(":", 1)
+        if (not token or change.get("token") != token or change.get("actor") != call.from_user.id
+                or (verb == "save" and current != OwnerAccessState.confirm.state)):
+            return await safe_callback_notice(call, "Konfirmasi kedaluwarsa. Buka /owner.", show_alert=True)
+        if verb == "cancel":
+            await close_owner_access(state)
+            await safe_callback_notice(call, "Dibatalkan.")
+            return await render_owner_access(call, 1)
+        try:
+            commit_owner_access(call.from_user.id, change)
+        except ValueError as exc:
+            text = "⚠️ " + html.escape(str(exc))
+        except sqlite3.Error:
+            return await safe_callback_notice(call, "Gagal menyimpan. Silakan coba lagi.", show_alert=True)
+        else:
+            label = "Owner ditambahkan" if change["action"] == "add" else "Akses owner dicabut"
+            text = f"✅ <b>{label}</b>\n\nID Telegram • <code>{change['uid']}</code>"
+        await close_owner_access(state)
+        await safe_callback_notice(call)
+        return await safe_edit_or_answer(call, text, parse_mode="HTML", reply_markup=owner_access_keyboard(
+            [("⬅️ Kelola Owner", "list:1")]))
+    if (current or get_owner_input_session(call.from_user.id)
+            or get_setting(owner_qris_pending_key(call.from_user.id), "0") == "1"):
+        return await safe_callback_notice(call, "Selesaikan atau batalkan sesi aktif terlebih dahulu.", show_alert=True)
+    if re.fullmatch(r"list:[1-9][0-9]{0,8}", action):
+        await safe_callback_notice(call)
+        return await render_owner_access(call, int(action.split(":")[1]))
+    if action == "add":
+        token = secrets.token_hex(12)
+        await state.update_data(owner_change=dict(actor=call.from_user.id, token=token, expires=time.time()+300))
+        await state.set_state(OwnerAccessState.target)
+        await safe_callback_notice(call)
+        return await safe_edit_or_answer(call, "➕ <b>TAMBAH OWNER</b>\n\n"
+            "Kirim ID Telegram pengguna yang sudah membuka /start atau teruskan pesan dari pengguna tersebut.\n\n"
+            "Anda akan diminta mengonfirmasi sebelum akses diberikan.",
+            reply_markup=owner_access_keyboard([("❌ Batal", "cancel:"+token)]), parse_mode="HTML")
+    values = callback_positive_numbers(action, "remove")
+    if not values or values[0] == ADMIN_ID:
+        return await safe_callback_notice(call, "Pilihan tidak valid.", show_alert=True)
+    conn = db()
+    try:
+        row = conn.execute("""SELECT g.grant_id,v.username FROM owner_grants g
+            LEFT JOIN verified_users v ON v.user_id=g.user_id WHERE g.primary_id=? AND g.user_id=?""",
+            (ADMIN_ID, values[0])).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return await safe_callback_notice(call, "Akses owner tidak ditemukan.", show_alert=True)
+    await safe_callback_notice(call)
+    await confirm_owner_access(call, state, values[0], row["username"], row["grant_id"])
+
+
+@router.message(OwnerAccessState.target, lambda m: (m.text is not None or m.forward_origin is not None)
+                and not (m.text or "").strip().startswith("/")
+                and (m.text or "").strip() not in PRICE_SESSION_EXCLUDED_TEXTS)
+async def owner_access_input(message: Message, state: FSMContext):
+    if not owner_access_private(message):
+        return
+    change = (await state.get_data()).get("owner_change") or {}
+    if change.get("actor") != message.from_user.id or change.get("expires", 0) <= time.time():
+        await close_owner_access(state)
+        return await message.answer("Sesi kedaluwarsa. Buka /owner untuk mencoba lagi.")
+    cancel = owner_access_keyboard([("❌ Batal", "cancel:"+change["token"])])
+    sender = getattr(message.forward_origin, "sender_user", None)
+    if message.forward_origin is not None and (not sender or sender.is_bot):
+        return await message.answer("Identitas pengirim tidak tersedia. Kirim ID Telegram pengguna.", reply_markup=cancel)
+    raw = str(sender.id) if sender else (message.text or "").strip()
+    if not re.fullmatch("[1-9][0-9]{0,15}", raw) or int(raw) >= 2**52 or int(raw) == message.bot.id:
+        return await message.answer("❌ Kirim ID Telegram pengguna berupa angka positif.", reply_markup=cancel)
+    uid = int(raw)
+    if is_owner(uid):
+        return await message.answer("Akun ini sudah menjadi owner.", reply_markup=cancel)
+    if security_blocked(uid):
+        return await message.answer("Akun ini diblokir. Buka blokir terlebih dahulu.", reply_markup=cancel)
+    conn = db()
+    try:
+        row = conn.execute("SELECT username FROM verified_users WHERE user_id=? AND active=1", (uid,)).fetchone()
+    finally:
+        conn.close()
+    if not row and not sender:
+        return await message.answer("ID belum dikenal. Minta pengguna membuka /start atau teruskan pesannya.", reply_markup=cancel)
+    await confirm_owner_access(message, state, uid, sender.username if sender else row["username"])
+
+
 @router.message(Command("owner"))
 async def owner(message: Message, state: FSMContext):
     if not is_owner(message.from_user.id):
         return await message.answer(owner_access_denied_text(), parse_mode="HTML")
 
-    set_setting("qris_upload_pending","0")
+    set_setting(owner_qris_pending_key(message.from_user.id),"0")
     clear_owner_input_session(message.from_user.id)
     await state.clear()
 
@@ -22663,7 +22915,7 @@ async def owner(message: Message, state: FSMContext):
         f"🛠️ <b>PANEL OWNER • {STORE_NAME}</b>\n\n"
         "Semua pengaturan toko ada di tombol berikut.\n\n"
         f"<i>{STORE_FOOTER}</i>",
-        reply_markup=owner_menu(),
+        reply_markup=owner_menu(message.from_user.id),
         parse_mode="HTML"
     )
 
@@ -22684,7 +22936,7 @@ async def owner_panel_callback(call: CallbackQuery, state: FSMContext):
     try:
         await safe_edit_or_answer(call, 
             text,
-            reply_markup=owner_menu(),
+            reply_markup=owner_menu(call.from_user.id),
             parse_mode="HTML"
         )
     except Exception:
@@ -22695,7 +22947,7 @@ async def owner_panel_callback(call: CallbackQuery, state: FSMContext):
             pass
         await call.message.answer(
             text,
-            reply_markup=owner_menu(),
+            reply_markup=owner_menu(call.from_user.id),
             parse_mode="HTML"
         )
     await call.answer()
@@ -27587,7 +27839,7 @@ async def owner_qris_set(call: CallbackQuery, state: FSMContext):
         return await deny_owner_callback(call)
 
     await state.clear()
-    set_setting("qris_upload_pending", "1")
+    set_setting(owner_qris_pending_key(call.from_user.id), "1")
     await state.set_state(OwnerState.set_qris)
 
     await safe_edit_or_answer(
@@ -27763,7 +28015,7 @@ async def owner_qris_photo_recovery(message: Message, state: FSMContext):
     if not is_owner(message.from_user.id):
         return
 
-    if get_setting("qris_upload_pending", "0") != "1":
+    if get_setting(owner_qris_pending_key(message.from_user.id), "0") != "1":
         return
 
     if not message.photo:
@@ -27781,7 +28033,7 @@ async def owner_qris_document_recovery(message: Message, state: FSMContext, bot:
     if not is_owner(message.from_user.id):
         return
 
-    if get_setting("qris_upload_pending", "0") != "1":
+    if get_setting(owner_qris_pending_key(message.from_user.id), "0") != "1":
         return
 
     document = message.document
@@ -27854,7 +28106,7 @@ async def owner_qris_note_input(message: Message, state: FSMContext):
 
     set_setting("payment_note", note[:300])
     await state.clear()
-    await message.answer("✅ Catatan pembayaran diperbarui.", reply_markup=owner_menu())
+    await message.answer("✅ Catatan pembayaran diperbarui.", reply_markup=owner_menu(message.from_user.id))
 
 
 
@@ -27884,7 +28136,7 @@ async def owner_qris_preview(call: CallbackQuery, bot: Bot):
     except Exception as exc:
         logging.exception("QRIS preview failed: %s", exc)
         set_setting("qris_file_id", "")
-        set_setting("qris_upload_pending", "1")
+        set_setting(owner_qris_pending_key(call.from_user.id), "1")
         await call.answer(
             "QRIS lama tidak valid. Kirim ulang gambar QRIS sekarang.",
             show_alert=True
@@ -30688,7 +30940,7 @@ async def owner_variant_button_name_input(message: Message, state: FSMContext):
         await state.clear()
         return await message.answer(
             "❌ Variasi tidak ditemukan.",
-            reply_markup=owner_menu()
+            reply_markup=owner_menu(message.from_user.id)
         )
 
     if not value:
@@ -30712,7 +30964,7 @@ async def owner_variant_button_name_input(message: Message, state: FSMContext):
         await state.clear()
         return await message.answer(
             "❌ Variasi tidak ditemukan.",
-            reply_markup=owner_menu()
+            reply_markup=owner_menu(message.from_user.id)
         )
 
     conn.execute(
@@ -30735,7 +30987,7 @@ async def owner_variant_button_name_input(message: Message, state: FSMContext):
         f"Stok otomatis: <b>{available_stock(updated)}</b>\n\n"
         "Tombol user akan tampil seperti:\n"
         f"<code>{html.escape(variant_button_label(updated))} ({available_stock(updated)})</code>",
-        reply_markup=owner_menu(),
+        reply_markup=owner_menu(message.from_user.id),
         parse_mode="HTML"
     )
 
@@ -31164,7 +31416,7 @@ async def owner_mark_popular_input(message: Message, state: FSMContext):
         conn.commit()
         conn.close()
         await state.clear()
-        await message.answer("✅ Status produk populer diperbarui.", reply_markup=owner_menu())
+        await message.answer("✅ Status produk populer diperbarui.", reply_markup=owner_menu(message.from_user.id))
     except Exception:
         await message.answer("❌ Format salah. Contoh: 1 | 1")
 
@@ -32391,7 +32643,7 @@ async def owner_low_stock_input(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"✅ Alert stok menipis diset ke <b>{value}</b>.",
-        reply_markup=owner_menu(),
+        reply_markup=owner_menu(message.from_user.id),
         parse_mode="HTML"
     )
 
@@ -32483,6 +32735,8 @@ async def owner_security_user_toggle(call: CallbackQuery):
         return await call.answer("Akses ditolak.", show_alert=True)
 
     user_id = int(call.data.split(":")[1])
+    if not is_primary_owner(call.from_user.id) and is_owner(user_id):
+        return await safe_callback_notice(call, "Owner tambahan tidak dapat memblokir owner.", show_alert=True)
     now = datetime.now().isoformat(timespec="seconds")
 
     conn = db()
@@ -32510,7 +32764,7 @@ async def owner_security_user_toggle(call: CallbackQuery):
         "🚫 User diblokir." if new_blocked else "✅ User dibuka kembali.",
         show_alert=True
     )
-    await safe_edit_or_answer(call, "✅ Status user diperbarui.", reply_markup=owner_menu())
+    await safe_edit_or_answer(call, "✅ Status user diperbarui.", reply_markup=owner_menu(call.from_user.id))
 
 
 @router.callback_query((F.data == "owner:reviews") | F.data.startswith("ownerreviewpage:"))
@@ -32827,7 +33081,7 @@ async def owner_broadcast_message(message: Message, state: FSMContext, bot: Bot)
     await state.clear()
     await message.answer(
         f"✅ Broadcast selesai.\nTerkirim: {sent}\nGagal: {failed}",
-        reply_markup=owner_menu()
+        reply_markup=owner_menu(message.from_user.id)
     )
 
 
@@ -32863,7 +33117,7 @@ async def owner_cashback_set(call: CallbackQuery):
     await call.answer(f"Cashback {value}% aktif." if value else "Cashback dimatikan.",show_alert=True)
     await safe_edit_or_answer(call, 
         f"🎯 Cashback otomatis: <b>{value}%</b>",
-        reply_markup=owner_menu(),
+        reply_markup=owner_menu(call.from_user.id),
         parse_mode="HTML"
     )
 
@@ -32969,6 +33223,8 @@ async def owner_bundles(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("bundlefirst:"))
 async def owner_bundle_first(call: CallbackQuery, state: FSMContext):
+    if not is_owner(call.from_user.id):
+        return await deny_owner_callback(call)
     first=int(call.data.split(":")[1])
     await state.update_data(bundle_first=first)
     conn=db()
@@ -32985,6 +33241,8 @@ async def owner_bundle_first(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("bundlesecond:"))
 async def owner_bundle_second(call: CallbackQuery, state: FSMContext):
+    if not is_owner(call.from_user.id):
+        return await deny_owner_callback(call)
     second=int(call.data.split(":")[1])
     data=await state.get_data()
     first=int(data.get("bundle_first",0))
@@ -33009,7 +33267,7 @@ async def owner_bundle_second(call: CallbackQuery, state: FSMContext):
     await safe_edit_or_answer(call, 
         f"✅ Paket dibuat:\n<b>{html.escape(name)}</b>\n\n"
         "User dapat menambahkan paket ini ke keranjang dari List Produk → Paket Hemat.",
-        reply_markup=owner_menu(),
+        reply_markup=owner_menu(call.from_user.id),
         parse_mode="HTML"
     )
     await call.answer("Paket dibuat.")
@@ -36860,7 +37118,7 @@ async def owner_global_search_input(message: Message,state: FSMContext):
 
     await message.answer(
         "\n".join(lines)[:3900],
-        reply_markup=owner_menu(),
+        reply_markup=owner_menu(message.from_user.id),
         parse_mode="HTML"
     )
 
@@ -37991,7 +38249,7 @@ async def stale_callback_recovery(call: CallbackQuery, state: FSMContext):
             "⚠️ <b>TOMBOL SUDAH KEDALUWARSA</b>\n\n"
             "Tombol dari pesan lama sudah tidak digunakan.\n"
             "Buka kembali panel owner untuk mendapatkan tombol terbaru.",
-            reply_markup=owner_menu(),
+            reply_markup=owner_menu(call.from_user.id),
             parse_mode="HTML"
         )
         return await safe_callback_notice(call, "Buka panel terbaru.")
@@ -38232,7 +38490,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.76"
+EXPECTED_SOURCE_VERSION = "17.77"
 
 
 def source_integrity_self_test():
