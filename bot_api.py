@@ -279,7 +279,7 @@ class Manager:
             if gmail and not self.host.valid_family_gmail(gmail):raise APIError('INVALID_INPUT')
             if self.host.available_stock(row)<1:raise APIError('OUT_OF_STOCK',409)
             total=int(self.host.effective_unit_price(row,1))
-            row=self.save_quote(key,kind,total,payload={'variant_id':variant,'family_gmail':gmail,'checkout_note':note})
+            row=self.save_quote(key,kind,total,payload={'product_id':row['product_id'],'variant_id':variant,'family_gmail':gmail,'checkout_note':note})
         elif kind=='otp':
             if set(body)!={'kind','offer_id'}:raise APIError('INVALID_INPUT')
             offer=self.quote(key,body['offer_id'],'otp_offer')
@@ -375,6 +375,7 @@ class Manager:
                 conn.rollback();return
             self.new_purchase_guard(key)
             variant=self.product(payload['variant_id'],conn)
+            if payload.get('product_id')!=variant['product_id']:raise APIError('QUOTE_EXPIRED',409)
             product=conn.execute('SELECT * FROM products WHERE id=?',(variant['product_id'],)).fetchone()
             total=int(self.host.effective_unit_price(variant,1))
             if total!=quote['total_idr']:raise APIError('PRICE_CHANGED',409)

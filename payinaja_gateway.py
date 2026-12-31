@@ -42,7 +42,7 @@ PREFIX = 'payi:'
 LABEL = '⚡ QRIS Otomatis'
 FINAL = {'SETTLED', 'SETTLED_BALANCE', 'FAILED', 'CANCELLED'}
 TX_PREFIX = 'payinaja.tx.'
-ADAPTER_VERSION = '17.77'
+ADAPTER_VERSION = '17.78'
 QR_BLOCKING_ERRORS = frozenset({'SCHEMA', 'MISMATCH', 'AUTH', 'ACCOUNT_CHANGED', 'DUPLICATE_REFERENCE'})
 DENIAL_LIMIT = 16384
 UPSTREAM_LIMIT = 16384
@@ -2131,6 +2131,7 @@ class Gateway:
                         created_at,voucher_code,discount_amount) VALUES(?,?,?,?,?,?,?,'pending',?,'unpaid',?,0,?,1,'',?,?,?)""",
                         (call.from_user.id, call.from_user.username or '', product['id'], variant_id, qty, unit, subtotal,
                          METHOD, note, amount, datetime.now().isoformat(timespec='seconds'), voucher, discount)).lastrowid
+                    self.host.bind_shop_order(conn, entity, data)
                     row = self.reserve(conn, 'order', entity, call.from_user.id, amount, shop_checkout=True)
                     self.host.automatic_qris.save_checkout_request(self.host, 'payinaja', conn, call.from_user.id,
                         variant_id, qty, request_id, row['id'])
@@ -2138,14 +2139,14 @@ class Gateway:
                 await self.render_payment_progress(call, row['id'])
                 await self.issue(row['id'])
             elif row['cancel_requested']:
-                await state.clear()
+                await self.host.clear_shop_draft(state)
                 return await self.show_existing_cancellation(call, row['id'])
             else:
                 try:
                     await self.refresh(row['id'])
                 except GatewayError:
                     pass
-            await state.clear()
+            await self.host.clear_shop_draft(state)
             await self.show_payment(call, row['id'])
 
     async def topup(self, call, amount, state=None):
@@ -2187,7 +2188,7 @@ class Gateway:
         waiting_for_qr = (row.get('shop_checkout') and not row['cancel_requested']
                           and row['state'] in {'NEW', 'REQUESTING', 'CREATE_UNKNOWN', 'PENDING'}
                           and not self.has_qr(row))
-        if row['purpose'] != 'order' or waiting_for_qr:
+        if row['purpose'] != 'order' or waiting_for_qr or (row.get('shop_checkout') and row['state']=='PENDING'):
             rows.append([InlineKeyboardButton(text='🔄 Periksa Pembatalan' if row['cancel_requested'] else '🔄 Cek Status',
                                              callback_data=PREFIX + 'u:check:' + row['id'])])
         if row['state'] not in FINAL | {'REVIEW', 'PAID_VERIFIED'} and not row['cancel_requested']:
@@ -2205,6 +2206,8 @@ class Gateway:
         once = self.host.am_once_order(row['entity_id']) if row['purpose'] == 'order' and not row.get('shop_checkout') else None
         if once:
             text += '🎬 Aktivasi AM Sekali Klik • 1 Akun\n'
+        if row.get('shop_checkout'):
+            text += self.host.shop_payment_details(row['entity_id'], row['user_id'])
         text += ('💰 Nominal saldo: ' if row['purpose'] == 'topup' else '💵 Harga pesanan: ') + self.host.rupiah(row['amount']) + '\n'
         if row['total_amount'] is not None:
             adjustment = row['total_amount'] - row['amount']
@@ -2538,13 +2541,14 @@ class Gateway:
         """Payment and fulfillment are reported independently from native facts."""
         reference = html.escape(self.host.invoice(row['entity_id']))
         amount = html.escape(self.host.rupiah(row['total_amount']))
+        details = self.host.shop_payment_details(row['entity_id'], row['user_id']) if row.get('shop_checkout') else ''
         if native['fulfillment_status'] == 'refunded' and native['status'] == 'refunded':
             return ('✅ <b>REFUND KE SALDO BOT</b>\n🎬 Aktivasi AM Sekali Klik\n🧾 Invoice: ' + reference
                     + '\n💵 Total pembayaran: ' + amount + '\n💰 Dana dikembalikan: '
                     + self.host.rupiah(native['total']) + '\nBiaya admin QRIS tidak termasuk refund.')
         if stage == 'completed':
             return ('✅ <b>PEMBAYARAN BERHASIL</b>\n📦 <b>PRODUK BERHASIL DIKIRIM</b>\n\n'
-                    '🧾 Invoice: <b>' + reference + '</b>\n💰 Pembayaran: <b>LUNAS</b>\n'
+                    '🧾 Invoice: <b>' + reference + '</b>\n' + details + '💰 Pembayaran: <b>LUNAS</b>\n'
                     '💵 Total pembayaran: <b>' + amount + '</b>\n📦 <b>COMPLETED</b>\n'
                     'Terima kasih telah berbelanja di Maboyy Digital.')
         status, note = {
@@ -2553,7 +2557,7 @@ class Gateway:
             'send_failed': ('Pengiriman sedang ditangani', 'Data akun tetap disimpan. Tidak perlu membayar ulang.'),
         }[stage]
         return ('✅ <b>PEMBAYARAN TERKONFIRMASI</b>\n⚡ <b>QRIS OTOMATIS MABOYY DIGITAL</b>\n'
-                '🧾 Invoice: <b>' + reference + '</b>\n💰 Status: <b>LUNAS</b>\n'
+                '🧾 Invoice: <b>' + reference + '</b>\n' + details + '💰 Status: <b>LUNAS</b>\n'
                 '💵 Total pembayaran: <b>' + amount + '</b>\n📦 Status pesanan: <b>' + status + '</b>\n\n' + note)
 
     def _order_notice_snapshot(self, ident, stage, conn):

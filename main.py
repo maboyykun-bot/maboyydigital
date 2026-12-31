@@ -2,7 +2,7 @@ import asyncio
 import os
 import sys
 
-EXPECTED_VERSION = "17.77"
+EXPECTED_VERSION = "17.78"
 
 import bot
 

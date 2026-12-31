@@ -6,7 +6,7 @@ from collections.abc import Mapping
 import os
 import re
 import traceback
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import sqlite3
 import logging
 import time
@@ -238,8 +238,8 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.77"
-SCHEMA_VERSION = 209
+BOT_VERSION = "17.78"
+SCHEMA_VERSION = 210
 
 CHECKOUT_TERMS_SHORT = (
     "📜 <b>Syarat Singkat</b>\n"
@@ -1585,7 +1585,8 @@ def init_db():
     # v16.26 inventory hardening:
     # fingerprint private credentials, quarantine old accidental duplicates,
     # and enforce DB-level uniqueness for future private inventory.
-    harden_existing_inventory_fingerprints(conn)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_inventory_unique_fingerprint'").fetchone():
+        harden_existing_inventory_fingerprints(conn)
     cur.execute(
         """CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_unique_fingerprint
            ON inventory_items(variant_id,content_fingerprint)
@@ -1610,7 +1611,13 @@ def init_db():
     klikqris_gateway.init_schema(conn)
     bot_api.init_schema(conn)
     backfill_manual_qris_deadlines(conn)
-    init_purchase_rating_schema(conn)
+    try:
+        init_shop_snapshots(conn)
+        init_purchase_rating_schema(conn)
+    except Exception:
+        conn.rollback()
+        conn.close()
+        raise
     reconcile_all_inventory_stock(conn)
     sync_all_product_sold_from_history(conn)
     conn.commit()
@@ -1904,8 +1911,8 @@ async def notify_restock_subscribers(
         (product_id,)
     ).fetchone()
     variant = conn.execute(
-        "SELECT * FROM product_variants WHERE id=?",
-        (variant_id,)
+        "SELECT * FROM product_variants WHERE id=? AND product_id=? AND active=1",
+        (variant_id,product_id)
     ).fetchone()
     subscribers = conn.execute(
         """SELECT user_id
@@ -1916,6 +1923,7 @@ async def notify_restock_subscribers(
     ).fetchall()
     conn.close()
 
+    stock_after=available_stock(variant) if variant else 0
     if not product_is_available(product) or not variant or stock_after <= 0:
         return {"sent": 0, "failed": 0, "subscribers": 0}
 
@@ -1923,13 +1931,13 @@ async def notify_restock_subscribers(
         [
             InlineKeyboardButton(
                 text="🛒 Lihat Produk",
-                callback_data=f"variant:{variant_id}"
+                callback_data=f"stockview:{product_id}:{variant_id}"
             )
         ],
         [
             InlineKeyboardButton(
                 text="🔕 Matikan Notif Restock",
-                callback_data=f"restock:{variant_id}"
+                callback_data=f"stockoff:{product_id}:{variant_id}"
             )
         ]
     ])
@@ -2030,8 +2038,8 @@ async def broadcast_restock_to_verified(
         (product_id,)
     ).fetchone()
     variant = conn.execute(
-        "SELECT * FROM product_variants WHERE id=?",
-        (variant_id,)
+        "SELECT * FROM product_variants WHERE id=? AND product_id=? AND active=1",
+        (variant_id,product_id)
     ).fetchone()
     users = conn.execute(
         """SELECT user_id, username
@@ -2041,14 +2049,15 @@ async def broadcast_restock_to_verified(
     ).fetchall()
     conn.close()
 
-    if not product or not variant or stock_after <= 0:
+    stock_after=available_stock(variant) if variant else 0
+    if not product_is_available(product) or not variant or stock_after <= 0:
         return {"sent": 0, "failed": 0}
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
                 text="🛒 Lihat Produk",
-                callback_data=f"variant:{variant_id}"
+                callback_data=f"stockview:{product_id}:{variant_id}"
             )
         ],
         [
@@ -2062,8 +2071,8 @@ async def broadcast_restock_to_verified(
     text = (
         "🚨 <b>RESTOCK MABOYY DIGITAL</b>\n\n"
         "Stok baru sudah tersedia.\n\n"
-        f"📦 Produk: <b>{product['name']}</b>\n"
-        f"🧩 Variasi: <b>{variant['name']}</b>\n"
+        f"📦 Produk: <b>{html.escape(product['name'])}</b>\n"
+        f"🧩 Variasi: <b>{html.escape(variant['name'])}</b>\n"
         f"✅ Stok tersedia: <b>{stock_after}</b>\n"
         f"💰 Harga: <b>{rupiah(variant['price'])}</b>\n\n"
         "Silakan order sebelum stok habis.\n\n"
@@ -2469,7 +2478,7 @@ def smart_stock_summary(conn):
 def sold_inventory_history(conn, limit: int = 30):
     return conn.execute(
         """SELECT ii.id,ii.content,ii.delivered_at,ii.order_id,
-                  v.name AS variant_name,p.name AS product_name,
+                  COALESCE(o.shop_variant,v.name) AS variant_name,COALESCE(o.shop_product,p.name) AS product_name,
                   o.user_id,o.qty,o.completed_at
            FROM inventory_items ii
            JOIN product_variants v ON v.id=ii.variant_id
@@ -3017,8 +3026,9 @@ async def send_delivery_payload(bot: Bot, user_id: int, order_id: int, delivery_
     conn.close()
     if not order:
         raise RuntimeError("Order tidak ditemukan saat delivery.")
-    if order['payment_method']=='PAYINAJA_AUTO' and (user_id!=order['user_id']
-            or order['payment_status']!='paid' or delivery_text!=order['delivery_text']):
+    with closing(db()) as check:
+        issue=shop_binding_issue(check,order,allocated=True)
+    if issue or user_id!=order['user_id'] or delivery_text!=order['delivery_text']:
         raise PayinajaDeliveryUncertain('DELIVERY_UNCERTAIN: delivery binding requires review')
     if order['payment_method']=='PAYINAJA_AUTO':
         with db() as conn:
@@ -3050,13 +3060,25 @@ async def send_delivery_payload(bot: Bot, user_id: int, order_id: int, delivery_
     current=conn.execute("SELECT delivery_chunks_sent FROM orders WHERE id=?",(order_id,)).fetchone()
     conn.close()
     sent_count=int(current["delivery_chunks_sent"] or 0) if current else 0
-    if order['payment_method']=='PAYINAJA_AUTO' and not 0<=sent_count<=len(chunks):
+    if not 0<=sent_count<=len(chunks):
         raise PayinajaDeliveryUncertain('DELIVERY_UNCERTAIN: send progress requires review')
 
     for index,chunk in enumerate(chunks):
         if index < sent_count:
             continue
         attempt=claim_payinaja_delivery_attempt(order_id,index) if order['payment_method']=='PAYINAJA_AUTO' else None
+        # Telegram has no idempotency key. A lost acknowledgement must not replay a secret.
+        if not attempt:
+            claim=secrets.token_hex(12)
+            with closing(db()) as guard,guard:
+                begin_immediate_retry(guard)
+                fresh=guard.execute("SELECT * FROM orders WHERE id=?",(order_id,)).fetchone()
+                if (shop_binding_issue(guard,fresh,allocated=True) or fresh['user_id']!=user_id
+                        or fresh['delivery_text']!=delivery_text or not guard.execute(
+                        """UPDATE orders SET shop_sending=? WHERE id=? AND shop_sending IS NULL
+                           AND delivery_chunks_sent=? AND fulfillment_status!='delivered'""",
+                        (claim,order_id,index)).rowcount):
+                    raise RuntimeError("Pengiriman memerlukan pemeriksaan.")
         try:
             sent=await bot.send_message(
                 user_id,
@@ -3071,6 +3093,9 @@ async def send_delivery_payload(bot: Bot, user_id: int, order_id: int, delivery_
                     raise PayinajaDeliveryUncertain('DELIVERY_UNCERTAIN: Telegram acknowledgement requires review')
         except (TelegramBadRequest,TelegramForbiddenError,TelegramRetryAfter):
             if attempt:update_payinaja_delivery_attempt(order_id,attempt['attempt_id'],rejected=True)
+            else:
+                with closing(db()) as guard,guard:
+                    guard.execute("UPDATE orders SET shop_sending=NULL WHERE id=? AND shop_sending=?",(order_id,claim))
             raise
         except BaseException as exc:
             if attempt:
@@ -3083,9 +3108,9 @@ async def send_delivery_payload(bot: Bot, user_id: int, order_id: int, delivery_
         conn=db()
         conn.execute(
             """UPDATE orders
-               SET delivery_chunks_sent=?
-               WHERE id=? AND delivery_chunks_sent<?""",
-            (index+1,order_id,index+1)
+               SET delivery_chunks_sent=?,shop_sending=NULL
+               WHERE id=? AND delivery_chunks_sent<? AND shop_sending=?""",
+            (index+1,order_id,index+1,claim)
         )
         conn.commit(); conn.close()
 
@@ -3173,6 +3198,49 @@ def user_delivery_actions_keyboard(order_id: int):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def shop_repeatable(oid):
+    with closing(db()) as conn:
+        return not conn.execute("""SELECT 1 FROM tools_vip_purchases WHERE order_id=?
+            UNION ALL SELECT 1 FROM tools_am_once WHERE order_id=?""",(oid,oid)).fetchone()
+
+
+def init_shop_snapshots(conn):
+    """Freeze new order identity inside the creator's transaction. No historical rewrite."""
+    add_column_if_missing(conn,'cart_items','product_id','INTEGER')
+    add_column_if_missing(conn,'cart_items','added_price','INTEGER')
+    for column in ('shop_product','shop_variant','shop_binding','shop_token','shop_sending'):
+        add_column_if_missing(conn,'orders',column,'TEXT')
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_shop_private_content ON inventory_items(content_fingerprint) WHERE inventory_mode='unique'")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_order_shop_token ON orders(shop_token) WHERE shop_token IS NOT NULL")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS shop_identity_insert AFTER INSERT ON orders
+        WHEN EXISTS(SELECT 1 FROM products WHERE id=NEW.product_id AND product_type NOT IN ('tools_vip','tools_am_once'))
+        BEGIN
+          UPDATE orders SET shop_product=(SELECT name FROM products WHERE id=NEW.product_id),
+             shop_variant=(SELECT name FROM product_variants WHERE id=NEW.variant_id AND product_id=NEW.product_id),
+             shop_binding=json_array(NEW.user_id,NEW.product_id,NEW.variant_id,NEW.qty,NEW.unit_price,NEW.total,
+                  NEW.payment_method,NEW.voucher_code,NEW.discount_amount,
+                  (SELECT sharing_mode FROM product_variants WHERE id=NEW.variant_id),
+                  (SELECT fulfillment_mode FROM products WHERE id=NEW.product_id),
+                  (SELECT product_type FROM products WHERE id=NEW.product_id))
+          WHERE id=NEW.id;
+        END""")
+    # Preserve labels for existing rows before the first subsequent rename.
+    for table,key,column,path in [('products','product_id','shop_product','item'),
+                                  ('product_variants','variant_id','shop_variant','variant')]:
+        conn.execute(f"""CREATE TRIGGER IF NOT EXISTS shop_keep_{column}
+            BEFORE UPDATE OF name ON {table} WHEN NEW.name IS NOT OLD.name
+            BEGIN
+            UPDATE orders SET {column}=COALESCE((SELECT CASE WHEN json_valid(snapshot_json)
+                THEN json_extract(snapshot_json,'$.{path}') END FROM payment_receipts
+                WHERE source='order' AND entity_id=CAST(orders.id AS TEXT)),OLD.name)
+            WHERE {key}=OLD.id AND {column} IS NULL;
+            END""")
+    for name in ('purchase_rating_order_insert','purchase_rating_order_complete'):
+        row=conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",(name,)).fetchone()
+        if row and 'NEW.shop_product' not in row[0]:
+            conn.execute('DROP TRIGGER '+name)
+
+
 def init_purchase_rating_schema(conn):
     """Queue new success transitions atomically, without backfilling old sales."""
     conn.execute('''CREATE TABLE IF NOT EXISTS purchase_rating_requests(
@@ -3212,7 +3280,7 @@ def init_purchase_rating_schema(conn):
     order_ok="NEW.status='completed' AND NEW.fulfillment_status='delivered' AND NEW.payment_status='paid' AND NEW.payment_method!='OWNER_FREE'"
     order_insert="""INSERT OR IGNORE INTO purchase_rating_requests(source,entity_key,user_id,reference,item_name)
         SELECT 'order',CAST(NEW.id AS TEXT),NEW.user_id,printf('MBY-%06d',NEW.id),
-          COALESCE((SELECT name FROM products WHERE id=NEW.product_id),'Produk Digital')
+          COALESCE(NEW.shop_product,(SELECT name FROM products WHERE id=NEW.product_id),'Produk Digital')
         WHERE NOT EXISTS(SELECT 1 FROM reviews WHERE order_id=NEW.id)"""
     trigger('purchase_rating_order_insert','orders','INSERT',order_ok,order_insert)
     trigger('purchase_rating_order_complete','orders','UPDATE',order_ok+
@@ -3604,7 +3672,7 @@ def review_order_snapshot(order_id: int, user_id: int | None = None):
     conn=db()
     try:
         sql=(
-            """SELECT o.*,p.name AS product_name,v.name AS variant_name,
+            """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name,
                       EXISTS(SELECT 1 FROM reviews r WHERE r.order_id=o.id) AS reviewed
                FROM orders o LEFT JOIN products p ON p.id=o.product_id
                LEFT JOIN product_variants v ON v.id=o.variant_id WHERE o.id=?"""
@@ -3698,9 +3766,9 @@ async def prepare_preorder_paid_order(order_id: int, bot: Bot) -> bool:
     conn=db()
     begin_immediate_retry(conn)
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.fulfillment_mode,
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.fulfillment_mode,
                   p.preorder_estimate,p.preorder_instructions,p.product_type,
-                  v.name AS variant_name
+                  COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id
@@ -3714,6 +3782,9 @@ async def prepare_preorder_paid_order(order_id: int, bot: Bot) -> bool:
     if row["payment_status"]!="paid":
         conn.rollback(); conn.close()
         return False
+    if row["status"]!="completed":
+        issue=shop_binding_issue(conn,row)
+        if issue:return await hold_shop_order(conn,row,bot,issue)
     if row["status"]=="completed" or row["preorder_status"]=="completed" or row["fulfillment_status"]=="delivered":
         conn.rollback(); conn.close()
         return True
@@ -3751,8 +3822,8 @@ async def prepare_preorder_paid_order(order_id: int, bot: Bot) -> bool:
     # User notification, idempotent.
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.preorder_estimate,p.preorder_instructions,p.product_type,
-                  v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.preorder_estimate,p.preorder_instructions,p.product_type,
+                  COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id
@@ -3797,7 +3868,7 @@ async def prepare_preorder_paid_order(order_id: int, bot: Bot) -> bool:
                 f"📦 Produk: <b>{html.escape(str(row['product_name']))}</b>\n"
                 f"🧩 Varian: <b>{html.escape(str(row['variant_name']))}</b>\n"
                 f"🔢 Qty: <b>{int(row['qty'] or 1)}</b>\n"
-                f"💰 Total: <b>{rupiah(int(row['payment_total'] or row['total'] or 0))}</b>\n"
+                f"💰 Total: <b>{rupiah(order_display_total(row))}</b>\n"
                 f"⏱ Estimasi: <b>{html.escape(str(row['preorder_estimate'] or '-'))}</b>\n"
                 + (f"📧 Gmail User: <b>{html.escape(order_family_gmail(row) or '-')}</b>\n" if str(row["product_type"] or "")=="famhead" else "")
                 + "\nStatus: ⏳ <b>Menunggu Diproses</b>",
@@ -3817,9 +3888,92 @@ async def prepare_preorder_paid_order(order_id: int, bot: Bot) -> bool:
     return False
 
 
+def shop_binding_issue(conn,order,*,allocated=False,resend=False):
+    """Check the persisted order, never a browser session or another buyer's inventory."""
+    if (not order or order['payment_status']!='paid' or order['status'] in ('cancelled','rejected','refunded')
+            or order['qty']<1 or order['user_id']<=0):
+        return 'ORDER_STATUS'
+    row=conn.execute("""SELECT v.product_id,v.sharing_mode,p.fulfillment_mode,p.product_type
+        FROM product_variants v JOIN products p ON p.id=v.product_id WHERE v.id=?""",(order['variant_id'],)).fetchone()
+    if not row or row['product_id']!=order['product_id'] or row['product_type'] in ('tools_vip','tools_am_once'):
+        return 'PRODUCT_VARIANT'
+    if order['shop_binding']:
+        try:fixed=json.loads(order['shop_binding'])
+        except (ValueError,TypeError):return 'ORDER_BINDING'
+        if not isinstance(fixed,list) or len(fixed)!=12:return 'ORDER_BINDING'
+        keys=('user_id','product_id','variant_id','qty','unit_price','total','payment_method','voucher_code','discount_amount')
+        if fixed[:9]!=[order[k] for k in keys] or (not resend and fixed[9:]!=list(row)[1:]):
+            return 'ORDER_CHANGED'
+        sharing,mode,kind=fixed[9:]
+        if order['payment_method'] in ('WALLET','QRIS','BANK_TRANSFER','BINANCE_PAY'):
+            expected=order['total']-int(order['discount_amount'] or 0)+int(order['unique_code'] or 0)
+            if expected!=order['payment_total'] or order['unit_price']*order['qty']!=order['total']:
+                return 'PAYMENT_AMOUNT'
+    else:
+        sharing,mode,kind=list(row)[1:]
+    if automatic_qris.managed(order) and not automatic_qris.payment_authorized(
+            _otp_sys.modules[__name__],conn,'order',order['id'],settled=True):
+        return 'PAYMENT_PROOF'
+    items=conn.execute('SELECT * FROM inventory_items WHERE order_id=? ORDER BY id',(order['id'],)).fetchall()
+    if mode=='preorder' or kind=='famhead':
+        return 'UNEXPECTED_ALLOCATION' if items else ''
+    if not items:
+        return 'ALLOCATION_MISSING' if allocated or order['delivery_text'] or order['account_sent'] or order['delivery_chunks_sent'] else ''
+    status='sold' if resend else 'allocated'
+    expected_mode='sharing' if sharing else 'unique'
+    if len(items)!=order['qty'] or any(
+            item['status']!=status or item['variant_id']!=order['variant_id']
+            or item['inventory_mode']!=expected_mode or not str(item['content'] or '').strip()
+            or (not sharing and item['content_fingerprint'] and
+                item['content_fingerprint']!=inventory_content_fingerprint(item['content'])) for item in items):
+        return 'ALLOCATION_MISMATCH'
+    payload='\n'.join(f"{idx}. {item['content']}" for idx,item in enumerate(items,1))
+    if (order['delivery_text'] or allocated) and order['delivery_text']!=payload:
+        return 'PAYLOAD_MISMATCH'
+    return ''
+
+
+async def hold_shop_order(conn,order,bot,issue):
+    error='SHOP_REVIEW:'+issue
+    changed=conn.execute("""UPDATE orders SET status='paid_pending_delivery',fulfillment_status='send_failed',
+        last_delivery_error=? WHERE id=? AND payment_status='paid' AND fulfillment_status!='delivered'
+        AND status NOT IN ('cancelled','rejected','refunded') AND COALESCE(last_delivery_error,'')!=?""",
+        (error,order['id'],error)).rowcount
+    conn.commit()
+    conn.close()
+    if not changed:return False
+    buyer=(None if issue=='ORDER_BINDING' else
+           json.loads(order['shop_binding'])[0] if order['shop_binding'] else order['user_id'])
+    details=(f"🧾 Invoice: {invoice(order['id'])}\n📦 Produk: {html.escape(order['shop_product'] or str(order['product_id']))}"
+             f"\n🧩 Variasi: {html.escape(order['shop_variant'] or str(order['variant_id']))}\n💰 Pembayaran: LUNAS")
+    for uid,text in [(buyer,"⚠️ PESANAN SEDANG DIPROSES\n\n"+details+
+            "\n\nPembayaran kamu sudah diterima. Pesanan sedang diperiksa tim kami. Tidak perlu membayar ulang."),
+            (ADMIN_ID,"🚨 PERINGATAN PENGIRIMAN PRODUK\n\n"+details+
+            f"\n👤 User ID: {buyer}\n💰 Total: {rupiah(order['payment_total'])}\n⚠️ Penyebab: {issue}"
+            "\nPengiriman ditahan. Periksa data pesanan dan alokasi stok.")]:
+        if uid:
+            try:await bot.send_message(uid,text,parse_mode='HTML')
+            except Exception:logging.warning("Shop hold notice failed order=%s",order['id'])
+    return False
+
+
+async def resend_shop_order(bot,uid,oid):
+    with closing(db()) as conn:
+        row=conn.execute("SELECT * FROM orders WHERE id=? AND user_id=?",(oid,uid)).fetchone()
+        if (not row or row['status']!='completed' or row['fulfillment_status']!='delivered'
+                or not row['delivery_text'] or shop_binding_issue(conn,row,allocated=True,resend=True)):
+            raise ValueError('Order tidak dapat dikirim ulang.')
+    await bot.send_message(uid,f"📩 Kirim ulang akun • {invoice(oid)}")
+    for chunk in split_delivery_text(row['delivery_text']):
+        await bot.send_message(uid,f"<pre>{html.escape(chunk)}</pre>",parse_mode="HTML")
+
+
 async def fulfill_order(order_id: int, bot: Bot) -> bool:
     gateway=automatic_qris.for_native(_otp_sys.modules[__name__],'order',order_id)
-    if gateway is None:return await _fulfill_order_impl(order_id,bot)
+    if gateway is None:
+        lock=_action_locks.setdefault(f'order-delivery:{order_id}',asyncio.Lock())
+        async with lock:
+            return await _fulfill_order_impl(order_id,bot)
     if gateway is PAYINAJA_GATEWAY:
         await payinaja_order_notice(bot,order_id,'confirmed')
     result=await gateway.fulfill_once(order_id,bot,_fulfill_order_impl)
@@ -3873,16 +4027,10 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
         conn.close()
         return False
 
-    if order['payment_method']=='PAYINAJA_AUTO':
-        variant_binding=conn.execute('SELECT product_id FROM product_variants WHERE id=?',
-                                     (order['variant_id'],)).fetchone()
-        if (order['status'] in {'cancelled','rejected'} or int(order['qty'] or 0)<=0
-                or not variant_binding or variant_binding['product_id']!=order['product_id']):
-            conn.execute("UPDATE orders SET status='paid_pending_delivery',fulfillment_status='send_failed',"
-                         "last_delivery_error='ALLOCATION_MISMATCH' WHERE id=? AND status NOT IN ('cancelled','rejected')",(order_id,))
-            conn.commit();conn.close()
-            await payinaja_order_notice(bot,order_id,'send_failed',issue='ALLOCATION_MISMATCH')
-            return False
+    issue=shop_binding_issue(conn,order)
+    if issue:return await hold_shop_order(conn,order,bot,issue)
+    if order['shop_sending']:
+        return await hold_shop_order(conn,order,bot,'DELIVERY_UNCERTAIN')
 
     product_mode=conn.execute(
         "SELECT COALESCE(fulfillment_mode,'ready') AS mode,product_type FROM products WHERE id=?",
@@ -3904,18 +4052,6 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
     ).fetchall()
 
     if allocated:
-        if order['payment_method']=='PAYINAJA_AUTO':
-            expected_payload='\n'.join(f"{idx}. {item['content']}" for idx,item in enumerate(allocated,start=1))
-            if (len(allocated)!=qty or any(item['variant_id']!=order['variant_id']
-                    or item['inventory_mode'] not in {'unique','sharing'} or not str(item['content'] or '').strip()
-                    for item in allocated)
-                    or (order['delivery_text'] and order['delivery_text']!=expected_payload)):
-                conn.execute("UPDATE orders SET status='paid_pending_delivery',fulfillment_status='send_failed',"
-                             "last_delivery_error='ALLOCATION_MISMATCH' WHERE id=?",(order_id,))
-                conn.commit();conn.close()
-                await payinaja_order_notice(bot,order_id,'send_failed',issue='ALLOCATION_MISMATCH')
-                return False
-        items = allocated
         # Retry already allocated credentials without holding the write lock
         # across Telegram I/O and the payload's separate database updates.
         conn.commit()
@@ -3938,7 +4074,7 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
                         WHERE id=? AND payment_status='paid' AND fulfillment_status!='delivered'
                         AND status NOT IN ('cancelled','rejected')""",(order_id,))
                     conn.commit()
-                else:conn.rollback()
+                else:return await hold_shop_order(conn,order,bot,'STOCK_EMPTY')
                 conn.close()
                 if order['payment_method']=='PAYINAJA_AUTO':
                     await notify_fulfillment_pending(bot,order,qty)
@@ -3950,30 +4086,29 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
             """SELECT * FROM inventory_items
                WHERE variant_id=?
                  AND status='available'
-                 AND inventory_mode IN ('unique','sharing')
+                 AND COALESCE(order_id,0)=0 AND inventory_mode IN ('unique','sharing')
                ORDER BY id ASC
                LIMIT ?""",
             (order["variant_id"],qty)
         ).fetchall()
 
+        if any(item['inventory_mode']!=('sharing' if sharing_mode else 'unique')
+               or not str(item['content'] or '').strip() or (not sharing_mode and item['content_fingerprint']
+               and item['content_fingerprint']!=inventory_content_fingerprint(item['content'])) for item in items):
+            return await hold_shop_order(conn,order,bot,'INVENTORY_MODE')
         if not sharing_mode:
-            fingerprints=[
-                str(item["content_fingerprint"] or "")
-                for item in items
-                if str(item["content_fingerprint"] or "")
-            ]
+            if any(conn.execute("""SELECT 1 FROM inventory_items WHERE inventory_mode='unique'
+                       AND content_fingerprint=? AND id!=? AND status IN ('allocated','sold') LIMIT 1""",
+                       (inventory_content_fingerprint(item['content']),item['id'])).fetchone() for item in items):
+                return await hold_shop_order(conn,order,bot,'PRIVATE_ALREADY_ASSIGNED')
+            fingerprints=[inventory_content_fingerprint(item['content']) for item in items]
             if len(fingerprints)!=len(set(fingerprints)):
-                conn.rollback()
-                conn.close()
-                logging.error(
-                    "Duplicate private credentials blocked during fulfillment order=%s",
-                    order_id
-                )
-                return False
+                return await hold_shop_order(conn,order,bot,'DUPLICATE_PRIVATE')
 
         if len(items) < qty:
+            if order['payment_method']!='PAYINAJA_AUTO':
+                return await hold_shop_order(conn,order,bot,'STOCK_EMPTY')
             missing = qty - len(items)
-            was_pending = order["status"] == "paid_pending_delivery"
             conn.execute(
                 """UPDATE orders
                    SET status='paid_pending_delivery',
@@ -3983,8 +4118,7 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
             )
             conn.commit()
             conn.close()
-            if not was_pending or order['payment_method']=='PAYINAJA_AUTO':
-                await notify_fulfillment_pending(bot, order, missing)
+            await notify_fulfillment_pending(bot, order, missing)
             return False
 
         # Allocate, don't mark sold yet.
@@ -3993,8 +4127,8 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
         allocated_count=conn.execute(
             f"""UPDATE inventory_items
                 SET status='allocated', order_id=?
-                WHERE id IN ({placeholders}) AND status='available'""",
-            (order_id,*item_ids)
+                WHERE id IN ({placeholders}) AND status='available' AND variant_id=? AND COALESCE(order_id,0)=0""",
+            (order_id,*item_ids,order['variant_id'])
         ).rowcount
 
         if int(allocated_count or 0)!=len(item_ids):
@@ -4062,7 +4196,7 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
         if not delivery_state or int(delivery_state["account_sent"] or 0)!=1:
             raise RuntimeError("Account delivery belum selesai.")
     except Exception as exc:
-        error_detail=str(exc)[:500]
+        error_detail=type(exc).__name__
         delivery_uncertain=False
         if order['payment_method']=='PAYINAJA_AUTO':
             try:delivery_uncertain=bool(payinaja_delivery_attempt(order_id))
@@ -4076,7 +4210,7 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
                    fulfillment_status='send_failed',
                    delivery_attempts=delivery_attempts+1,
                    last_delivery_error=?
-               WHERE id=?""",
+               WHERE id=? AND fulfillment_status!='delivered' AND payment_status='paid'""",
             (error_detail, order_id)
         )
         conn.commit()
@@ -4125,6 +4259,8 @@ async def _fulfill_order_impl(order_id: int, bot: Bot) -> bool:
     fresh = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
 
     if fresh and fresh["fulfillment_status"] != "delivered":
+        issue=shop_binding_issue(conn,fresh,allocated=True)
+        if issue:return await hold_shop_order(conn,fresh,bot,issue)
         conn.execute(
             """UPDATE inventory_items
                SET status='sold', delivered_at=?
@@ -4174,6 +4310,32 @@ async def fulfill_pending_for_variant(variant_id: int, bot: Bot):
         await fulfill_order(row["id"], bot)
 
 
+
+
+def shop_relationship_audit(conn):
+    """Inspect inactive and active catalog rows. Report identifiers only, never credentials."""
+    summary=conn.execute("""SELECT count(*) AS products,COALESCE(sum(active=1),0) AS active,
+        (SELECT count(*) FROM product_variants) AS variants FROM products""").fetchone()
+    checks={
+        'Varian tanpa produk':"""SELECT v.id FROM product_variants v LEFT JOIN products p ON p.id=v.product_id
+            WHERE p.id IS NULL""",
+        'Pesanan dan varian berbeda':"""SELECT o.id FROM orders o JOIN product_variants v ON v.id=o.variant_id
+            WHERE o.product_id!=v.product_id""",
+        'Stok perlu diperiksa':"""SELECT i.id FROM inventory_items i
+            LEFT JOIN product_variants v ON v.id=i.variant_id LEFT JOIN orders o ON o.id=i.order_id
+            WHERE v.id IS NULL OR (i.status IN ('sold','allocated') AND (o.id IS NULL OR o.variant_id!=i.variant_id
+                OR o.product_id!=v.product_id OR (i.status='sold' AND o.fulfillment_status!='delivered')))
+            OR (i.status='available' AND COALESCE(i.order_id,0)!=0)
+            OR (i.status IN ('available','allocated') AND (i.inventory_mode!=CASE v.sharing_mode
+                WHEN 1 THEN 'sharing' ELSE 'unique' END OR TRIM(i.content)=''))""",
+        'Jumlah stok terikat tidak sesuai':"""SELECT o.id FROM orders o JOIN inventory_items i ON i.order_id=o.id
+            WHERE i.status IN ('sold','allocated') GROUP BY o.id HAVING COUNT(*)!=o.qty"""
+    }
+    lines=[f"📦 Katalog: {summary['products']} produk ({summary['active']} aktif), {summary['variants']} variasi"]
+    for title,sql in checks.items():
+        row=conn.execute("SELECT COUNT(*),MIN(id) FROM ("+sql+")").fetchone()
+        if row[0]:lines.append(f"⚠️ {title}: {row[0]} • contoh ID {row[1]}")
+    return lines
 
 
 def database_health_report():
@@ -4748,6 +4910,12 @@ def reserve_stock_for_order(conn, variant_id: int, qty: int) -> bool:
                          (variant_id,)).fetchone()
     if not product_is_available(product):
         return False
+    # Reject stale cached stock without touching another buyer's reservation.
+    if not product_is_preorder(product) and not product_is_famhead(product):
+        physical=conn.execute("""SELECT COUNT(*) FROM inventory_items i JOIN product_variants v ON v.id=i.variant_id
+            WHERE i.variant_id=? AND i.status='available' AND COALESCE(i.order_id,0)=0 AND TRIM(i.content)!=''
+            AND i.inventory_mode=CASE v.sharing_mode WHEN 1 THEN 'sharing' ELSE 'unique' END""",(variant_id,)).fetchone()[0]
+        if physical<reserved_qty_for_variant(conn,variant_id)+qty:return False
     # Repair any stale cached reservation count first.
     sync_variant_reserved_stock(conn, variant_id)
 
@@ -5608,7 +5776,63 @@ def voucher_validate(code: str,user_id: int,product_id: int,variant_id: int,subt
         if owned:conn.close()
 
 
+class ShopQuoteError(VoucherCheckoutError):
+    pass
+
+
+def shop_ids(data):
+    quote=data['checkout_quote']
+    return dict(product_id=quote['product_id'],variant_id=quote['variant_id'],quote_token=quote['token'])
+
+
+def shop_quote_issue(conn,data,uid,pid,vid):
+    q=data.get('checkout_quote') or {}
+    if (not q or q.get('user_id')!=uid or q.get('chat_id')!=uid or q.get('product_id')!=pid
+            or q.get('variant_id')!=vid or q.get('qty')!=1 or q.get('expires',0)<=time.time()
+            or conn.execute('SELECT 1 FROM orders WHERE shop_token=?',(q['token'],)).fetchone()):
+        return SHOP_EXPIRED
+    saved=conn.execute('SELECT data FROM fsm_storage WHERE storage_key=?',(q.get('scope'),)).fetchone()
+    if not saved:return SHOP_EXPIRED
+    screen=json.loads(saved[0])
+    if (screen.get('product_id')!=pid or screen.get('variant_id')!=vid or screen.get('user_id')!=uid
+            or screen.get('expires',0)<=time.time() or screen.get('quote_token')!=q['token']):
+        return SHOP_EXPIRED
+    v=conn.execute('SELECT * FROM product_variants WHERE id=? AND product_id=? AND active=1',(vid,pid)).fetchone()
+    p=conn.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+    if not v or not product_is_available(p) or available_stock(v)<1:
+        return "Stok atau produk tidak tersedia. Silakan buka List Produk kembali."
+    if (q['unit']!=effective_unit_price(v,1) or q['product']!=p['name'] or q['variant']!=v['name']
+            or q['sharing']!=v['sharing_mode'] or q['type']!=p['product_type'] or q['mode']!=p['fulfillment_mode']):
+        return "⚠️ Harga atau detail produk berubah. Periksa dan konfirmasi ulang."
+    return ''
+
+
+async def refresh_shop_quote(call,state,vid,issue):
+    if issue.startswith('⚠️ Harga'):
+        await state.update_data(checkout_voucher_discount=None,checkout_voucher_variant_id=0)
+        return await render_shop_summary(call,state,vid,issue)
+    return await safe_callback_notice(call,issue,show_alert=True)
+
+
+def bind_shop_order(conn,oid,data):
+    q=data['checkout_quote']
+    if data.get('checkout_cart_item'):
+        conn.execute('DELETE FROM cart_items WHERE id=? AND user_id=? AND variant_id=?',
+                     (data['checkout_cart_item'],q['user_id'],q['variant_id']))
+    conn.execute('UPDATE orders SET shop_token=? WHERE id=?',(q['token'],oid))
+    conn.execute("UPDATE fsm_storage SET data=? WHERE storage_key=?",
+        (json.dumps({'stage':'invoice','order_id':oid}),q['scope']))
+
+
 def checkout_discount_from_state(data: dict,user_id: int,product_id: int,variant_id: int,subtotal: int,*,conn=None):
+    if conn is not None:
+        issue=shop_quote_issue(conn,data,user_id,product_id,variant_id)
+        if issue:raise ShopQuoteError(issue)
+        q=data['checkout_quote']
+        if (q['subtotal']!=subtotal or q['voucher']!=data.get('checkout_voucher_code','')
+                or q['discount']!=int(data.get('checkout_voucher_discount') or 0)
+                or q['total']!=max(0,subtotal-q['discount'])):
+            raise ShopQuoteError(SHOP_EXPIRED)
     if data.get('checkout_voucher_rejected'):
         raise VoucherCheckoutError(str(data.get('checkout_voucher_error') or 'Voucher ditolak. Pilih voucher lain atau lanjut tanpa voucher.'))
     code=str(data.get('checkout_voucher_code','') or '').strip().upper()
@@ -5623,6 +5847,7 @@ def checkout_discount_from_state(data: dict,user_id: int,product_id: int,variant
 
 
 async def reject_checkout_voucher(call,state,variant_id,error):
+    if isinstance(error,ShopQuoteError):return await refresh_shop_quote(call,state,variant_id,str(error))
     if not getattr(error,'wallet_only',False):
         await state.update_data(checkout_voucher_code='',checkout_voucher_discount=None,checkout_voucher_variant_id=0,
                                 checkout_voucher_rejected=True,checkout_voucher_error=str(error))
@@ -5634,7 +5859,7 @@ async def reject_checkout_voucher(call,state,variant_id,error):
     buttons.append([InlineKeyboardButton(text='⬅️ Ringkasan',callback_data=f'confirm:{variant_id}:1')])
     await safe_edit_or_answer(call,('🎟️ <b>TOTAL PEMBAYARAN Rp0</b>' if getattr(error,'wallet_only',False) else '❌ <b>VOUCHER DITOLAK</b>')
         +'\n\n'+html.escape(str(error))+'\n\nPembayaran belum dibuat; saldo tidak dipotong.',
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),parse_mode='HTML')
+        reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=buttons),'voucher_error',**shop_ids(await state.get_data())),parse_mode='HTML')
     await safe_callback_notice(call)
 
 
@@ -5721,6 +5946,17 @@ def professional_invoice_text(order, product_name: str = "", variant_name: str =
 
 
 
+def shop_payment_details(oid,uid):
+    with closing(db()) as conn:
+        row=conn.execute("""SELECT COALESCE(o.shop_product,p.name),COALESCE(o.shop_variant,v.name),o.qty
+            FROM orders o LEFT JOIN products p ON p.id=o.product_id
+            LEFT JOIN product_variants v ON v.id=o.variant_id AND v.product_id=o.product_id
+            WHERE o.id=? AND o.user_id=? AND o.payment_method='PAYINAJA_AUTO'""",(oid,uid)).fetchone()
+    if not row:return ''
+    return (f"📦 Produk: {rating_html_excerpt(row[0] or '-',90)}\n"
+            f"🧩 Variasi: {rating_html_excerpt(row[1] or '-',80)}\n🔢 Jumlah: {row[2]}\n")
+
+
 def professional_invoice_for_order(order_id: int):
     conn = db()
     order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
@@ -5740,8 +5976,8 @@ def professional_invoice_for_order(order_id: int):
 
     return professional_invoice_text(
         order,
-        product["name"] if product else "-",
-        variant["name"] if variant else "-"
+        order["shop_product"] or (product["name"] if product else "-"),
+        order["shop_variant"] or (variant["name"] if variant else "-")
     )
 
 
@@ -9519,6 +9755,13 @@ def order_user_status_label(order) -> str:
     return "🟡 Menunggu Pembayaran"
 
 
+def order_display_total(row):
+    if ('discount_amount' in row.keys() and 'payment_method' in row.keys() and row['payment_method']=='WALLET'
+            and row['discount_amount']==row['total'] and not row['payment_total']):
+        return 0
+    return int(row['payment_total'] or row['total'] or 0)
+
+
 def order_detail_text(order) -> str:
     product_name=order["product_name"] or "Produk lama"
     variant_name=order["variant_name"] or "Standard"
@@ -9526,7 +9769,7 @@ def order_detail_text(order) -> str:
     completed=format_wib_datetime(order["completed_at"] or "-",compact=True)
     note=order["note"] or "-"
     method=payment_method_label(order["payment_method"])
-    total=int(order["payment_total"] or order["total"] or 0)
+    total=order_display_total(order)
     reject_reason=(order["payment_reject_reason"] or "").strip()
     reviewed=order_has_review(int(order["id"]))
     rating_line=""
@@ -9644,6 +9887,9 @@ def order_detail_keyboard(order, *, include_history: bool = True):
                     callback_data=f"reviewopen:{order['id']}"
                 )
             ])
+        if (payment_status=='paid' and order['payment_method']!='OWNER_FREE'
+                and shop_repeatable(order['id'])):
+            rows.append([InlineKeyboardButton(text="🔁 Beli Lagi",callback_data=f"repeatorder:{order['id']}")])
         actions=[InlineKeyboardButton(text="📸 Kirim Bukti Login",callback_data=f"loginproof:{order['id']}")]
         if payment_status=="paid" and str(order["delivery_text"] or "").strip():
             actions.append(InlineKeyboardButton(text="📩 Kirim Ulang Akun",callback_data=f"resendorder:{order['id']}"))
@@ -9827,12 +10073,17 @@ def payment_proof_caption(entity: str, row) -> str:
         bank_tail = '\n\n' + binance_order_text(row['id'])
     if entity == "order":
         proof_note = bank_accounts.fragment(row["note"] or "-",260) if bank_tail else html.escape(row["note"] or "-")
+        item = ""
+        if "shop_product" in row.keys() and row["shop_product"]:
+            item = (f"📦 Produk: {rating_html_excerpt(row['shop_product'],70)}\n"
+                    f"🧩 Variasi: {rating_html_excerpt(row['shop_variant'] or '-',60)} × {row['qty']}\n")
         return (
             "🧾 <b>BUKTI PEMBAYARAN ORDER</b>\n\n"
             f"Invoice: <b>{invoice(row['id'])}</b>\n"
+            f"{item}"
             f"User ID: <code>{row['user_id']}</code>\n"
             f"Metode: <b>{html.escape(payment_method_label(row['payment_method']))}</b>\n"
-            f"Total: <b>{rupiah(row['payment_total'] or row['total'])}</b>\n"
+            f"Total: <b>{rupiah(order_display_total(row))}</b>\n"
             f"Kode unik: <b>+{int(row['unique_code'] or 0)}</b>\n"
             f"Catatan: <b>{proof_note}</b>\n\n"
             "Periksa bukti sebelum konfirmasi."
@@ -10463,7 +10714,7 @@ async def shopeepay_generate_qr(order_id: int, amount: int, *, partner_reference
 def payment_confirmation_snapshot(order_id: int):
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -10497,7 +10748,7 @@ def payment_confirmation_text(order_id: int):
         f"👤 <code>{int(row['user_id'])}</code>\n"
         f"📦 {html.escape(row['product_name'] or 'Produk lama')} — "
         f"{html.escape(row['variant_name'] or 'Standard')}\n"
-        f"💰 {rupiah(row['payment_total'] or row['total'])}\n"
+        f"💰 {rupiah(order_display_total(row))}\n"
         f"💳 Payment: <b>PAID</b>\n"
         f"📨 Fulfillment: {delivery_label}\n\n"
         "Order sudah masuk ke <b>✅ History Sukses</b>."
@@ -10530,6 +10781,9 @@ def confirm_order_payment_atomic(order_id: int, paid_amount: int | None = None, 
             order=conn.execute('SELECT * FROM orders WHERE id=?',(order_id,)).fetchone()
             if not order:return None,False
             if manual_confirmation_required(order) and not is_owner(verified_by):return None,False
+            if (paid_amount is not None and (type(paid_amount) is not int
+                    or paid_amount!=int(order['payment_total'] or order['total']))):
+                return None,False
             if str(order['payment_method'] or '') == 'BINANCE_PAY':
                 try:
                     snapshot = BINANCE_PAY.invoice(conn, order_id)
@@ -10918,31 +11172,22 @@ def product_list_order_sql(conn, *, alias: str = "") -> str:
     return f"COALESCE({prefix}name,'') COLLATE PRODUCT_NAME_AZ, {prefix}id"
 
 
-def user_reply_menu(view: str = "all", *, product_ids=None):
+def user_reply_menu(view: str = "all", *, product_ids=None, page=1):
     view=view if view in {"all","popular","flash"} else "all"
-    if product_ids is None:
-        conn=db()
-        try:
-            order_sql=product_list_order_sql(conn)
-            rows=conn.execute(
-                f"SELECT id FROM products WHERE active=1 {product_view_filter(view)} "
-                f"ORDER BY {order_sql} LIMIT 25"
-            ).fetchall()
-            product_ids=[int(row["id"]) for row in rows]
-        finally:
-            conn.close()
-    else:
-        product_ids=list(product_ids)[:25]
+    # The start menu is not a numbered catalog.
+    product_ids=list(product_ids or [])
+    first=max(0,(page-1)*PRODUCTS_PAGE_SIZE) if len(product_ids)>25 else 0
+    last=min(len(product_ids),first+PRODUCTS_PAGE_SIZE if len(product_ids)>25 else 25)
 
     keyboard=[[
         KeyboardButton(text="🏷️ List Produk"),
         KeyboardButton(text="🎁 Voucher"),
         KeyboardButton(text="📁 Laporan Stok"),
     ]]
-    for offset in range(0,len(product_ids),5):
+    for offset in range(first,last,5):
         keyboard.append([
             KeyboardButton(text=str(index+1))
-            for index in range(offset,min(offset+5,len(product_ids)))
+            for index in range(offset,min(offset+5,last))
         ])
     keyboard.append([
         KeyboardButton(text="💰 Isi Saldo"),
@@ -10951,7 +11196,7 @@ def user_reply_menu(view: str = "all", *, product_ids=None):
     keyboard.append([KeyboardButton(text="💬 Hubungi Owner")])
     return ReplyKeyboardMarkup(
         keyboard=keyboard,resize_keyboard=True,is_persistent=True,
-        input_field_placeholder="Pilih menu atau nomor produk"
+        input_field_placeholder="Pilih menu atau nomor produk" if product_ids else "Pilih menu"
     )
 
 
@@ -10960,9 +11205,9 @@ def catalog_selection_snapshot(data):
     data=data if isinstance(data,dict) else {}
     view=data.get("catalog_view","all")
     view=view if view in {"all","popular","flash"} else "all"
-    if "catalog_product_ids" not in data:
-        return view,None
-    if data.get("catalog_ready") is False:
+    if (data.get("catalog_ready") is not True or data.get("catalog_version")!=2
+            or type(data.get("catalog_rendered_at")) is not int
+            or not 0<=time.time()-data.get("catalog_rendered_at",0)<1800):
         return view,[]
     product_ids=data.get("catalog_product_ids")
     if not isinstance(product_ids,list) or any(
@@ -10970,11 +11215,12 @@ def catalog_selection_snapshot(data):
         for value in product_ids
     ):
         return view,[]
+    if len(set(product_ids))!=len(product_ids):return view,[]
     return view,product_ids
 
 
 def catalog_context(target,state: FSMContext = None) -> FSMContext:
-    """Store catalog selection separately so checkout wizard clears keep its digits valid."""
+    """Separate catalog and shop actions from the default FSM and other features."""
     message=target if isinstance(target,Message) else getattr(target,"message",None)
     previous=getattr(state,"key",None)
     user_id=int(getattr(getattr(target,"from_user",None),"id",None)
@@ -11038,7 +11284,7 @@ async def catalog_reply_menu(target,state: FSMContext = None):
     context=catalog_context(target,state)
     data=await context.get_data() if context is not None else {}
     view,product_ids=catalog_selection_snapshot(data)
-    return user_reply_menu(view,product_ids=product_ids)
+    return user_reply_menu(view,product_ids=product_ids,page=data.get("catalog_page",1))
 
 
 def shop_reply_keyboard_context(target):
@@ -11177,7 +11423,7 @@ async def refresh_shop_reply_keyboard(target,keyboard,*,activate_start=False):
 
 async def _refresh_shop_reply_keyboard_locked(target,keyboard,context,*,force=False,activate_start=False):
     """Replace one tracked keyboard prompt only when its actual markup changes."""
-    text="⌨️ Pilih menu atau ketik nomor produk."
+    text="⌨️ Pilih menu atau ketik nomor produk." if any(b.text.isdigit() for row in keyboard.keyboard for b in row) else "⌨️ Pilih menu."
     message=target if isinstance(target,Message) else getattr(target,"message",None)
 
     async def deliver():
@@ -11495,6 +11741,164 @@ async def hide_shop_keyboard_for_callback(call,*,force=False):
             call,context,lock._shop_reply_data)
 
 
+SHOP_EXPIRED="⚠️ Sesi pembelian sudah berakhir.\nSilakan pilih kembali produk yang ingin dibeli."
+SHOP_INPUTS={CheckoutState.waiting_note.state,CheckoutState.waiting_voucher.state,CheckoutState.waiting_family_gmail.state}
+SHOP_ACTIONS=('variant:', 'back_product:', 'qty:', 'restock:', 'confirm:', 'checkoutpay:',
+              'checkoutnote:', 'checkoutvoucher:', 'checkoutvoucherclear:', 'checkoutcancel:',
+              'payselect:', 'paymanual:', 'payauto:', 'paywallet:', 'process:', 'processbank:',
+              'processbinance:', 'processauto:', 'cartadd:', 'cartremove:', 'cartcheckout:',
+              'bundleadd:', 'bundlepick:', 'repeat:last', 'repeatitem:')
+
+
+async def clear_shop_draft(state):
+    if not state:return
+    data=await state.get_data()
+    retained={k:v for k,v in data.items() if not k.startswith('checkout_') and k!='family_gmail'}
+    if data!=retained:await state.set_data(retained)
+    if await state.get_state() in SHOP_INPUTS:await state.set_state(None)
+
+
+async def shop_screen(target,markup,stage,**values):
+    """A callback identifies one button in the last screen for this exact bot/chat/user."""
+    ctx=catalog_context(target)
+    old=await ctx.get_data()
+    token=secrets.token_urlsafe(12)
+    actions=[]
+    for row in markup.inline_keyboard:
+        for button in row:
+            action=button.callback_data or ''
+            if action.startswith(SHOP_ACTIONS) or action in ('products','popular','flash','shop:cart','shop:bundles'):
+                actions.append(action)
+                button.callback_data=f'buy:{token}:{len(actions)-1}'
+    await ctx.set_data(dict(stage=stage,token=token,actions=actions,expires=time.time()+1800,
+                            user_id=ctx.key.user_id,chat_id=ctx.key.chat_id,**values))
+    if old.get('catalog_ready') or stage=='product':
+        try:await hide_shop_keyboard_for_callback(target,force=True)
+        except Exception:logging.warning("Catalog keyboard removal deferred")
+    return markup
+
+
+def live_shop_screen(screen,ctx):
+    return (screen.get('user_id')==ctx.key.user_id and screen.get('chat_id')==ctx.key.chat_id
+            and screen.get('expires',0)>time.time())
+
+
+async def valid_shop_input(message,state,stage):
+    ctx=catalog_context(message,state)
+    current=await ctx.get_data()
+    data=await state.get_data()
+    if (live_shop_screen(current,ctx) and current.get('stage')==stage
+            and current.get('variant_id')==data.get('checkout_variant_id')
+            and data.get('checkout_quote',{}).get('expires',0)>time.time()):
+        return True
+    await clear_shop_draft(state)
+    await message.answer(SHOP_EXPIRED)
+    return False
+
+
+class ShopActionMiddleware(BaseMiddleware):
+    async def __call__(self,handler,event,data):
+        raw=event.data or ''
+        if not raw.startswith(SHOP_ACTIONS+('buy:','stockview:','stockswitch:','repeatorder:','product:','shop:cart','shop:bundles')):
+            return await handler(event,data)
+        uid=event.from_user.id
+        if not event.message or event.message.chat.id!=uid or str(event.message.chat.type)!='private' or security_blocked(uid):
+            return await safe_callback_notice(event,SHOP_EXPIRED,show_alert=True)
+        state=data['state']
+        if await state.get_state() not in SHOP_INPUTS|{None}:
+            return await safe_callback_notice(event,'Selesaikan sesi yang sedang berjalan terlebih dahulu.',show_alert=True)
+        ctx=catalog_context(event,state)
+        current=await ctx.get_data()
+        if raw.startswith('buy:'):
+            parts=raw.split(':')
+            if (len(parts)!=3 or not live_shop_screen(current,ctx) or current.get('token')!=parts[1]
+                    or not re.fullmatch('[0-9]{1,5}',parts[2]) or int(parts[2])>=len(current['actions'])):
+                return await safe_callback_notice(event,SHOP_EXPIRED,show_alert=True)
+            raw=current['actions'][int(parts[2])]
+            event=event.model_copy(update={'data':raw})
+        elif raw.startswith(SHOP_ACTIONS):
+            return await safe_callback_notice(event,SHOP_EXPIRED,show_alert=True)
+        if raw.startswith(('variant:','back_product:','confirm:','cartadd:')):
+            vid=int(raw.split(':')[1])
+            pid=current.get('product_id')
+            if current.get('stage')=='cart':
+                pid=next((i[1] for i in current['items'] if i[2]==vid),None)
+            with closing(db()) as conn:
+                if not pid or not conn.execute('SELECT 1 FROM product_variants WHERE product_id=? AND id=? AND active=1',(pid,vid)).fetchone():
+                    return await safe_callback_notice(event,'Produk atau variasi telah berubah. Buka List Produk kembali.',show_alert=True)
+        if raw.startswith(('variant:','back_product:','product:','shop:cart','shop:bundles')) or (
+                raw.startswith('confirm:') and current.get('stage') in ('cart','variant')):
+            await clear_shop_draft(state)
+        if raw.startswith('confirm:') and current.get('stage')=='cart':
+            await state.update_data(checkout_cart_item=next(i[0] for i in current['items'] if i[2]==vid))
+        if raw.startswith('confirm:') and await state.get_state() in SHOP_INPUTS:
+            await state.set_state(None)
+        if raw.startswith(('paymanual:','checkoutpay:','process','paywallet:','checkoutnote:','checkoutvoucher:','checkoutvoucherclear:')):
+            draft=await state.get_data()
+            q=draft.get('checkout_quote',{})
+            if not q or current.get('variant_id')!=q.get('variant_id') or q['expires']<=time.time():
+                return await safe_callback_notice(event,SHOP_EXPIRED,show_alert=True)
+            with closing(db()) as conn:
+                issue=shop_quote_issue(conn,draft,uid,q['product_id'],q['variant_id'])
+            if issue:
+                return await refresh_shop_quote(event,state,q['variant_id'],issue)
+        return await handler(event,data)
+
+
+router.callback_query.outer_middleware(ShopActionMiddleware())
+
+
+@router.callback_query(F.data.startswith('stockoff:'))
+async def unsubscribe_stock(call: CallbackQuery):
+    ids=callback_positive_numbers(call.data,'stockoff',2)
+    if not ids:return await safe_callback_notice(call,"Variasi tidak valid.",show_alert=True)
+    with closing(db()) as conn,conn:
+        conn.execute('DELETE FROM restock_subscriptions WHERE user_id=? AND product_id=? AND variant_id=?',
+                     (call.from_user.id,*ids))
+    await safe_callback_notice(call,"🔕 Notifikasi restock dinonaktifkan.",show_alert=True)
+
+
+@router.callback_query(F.data.startswith('stockview:') | F.data.startswith('stockswitch:'))
+async def open_restock(call: CallbackQuery,state: FSMContext):
+    parts=call.data.split(':')
+    ids=callback_positive_numbers(':'.join(parts[:3]),parts[0],2)
+    if not ids:return await safe_callback_notice(call,SHOP_EXPIRED,show_alert=True)
+    pid,vid=ids
+    ctx=catalog_context(call,state)
+    current=await ctx.get_data()
+    if parts[0]=='stockswitch':
+        if (len(parts)!=4 or not live_shop_screen(current,ctx)
+                or current.get('restock_choice')!=[pid,vid,parts[3]]):
+            return await safe_callback_notice(call,SHOP_EXPIRED,show_alert=True)
+    elif (live_shop_screen(current,ctx) and current.get('stage') not in ('cart','bundles','cancelled')
+          and (current.get('product_id')!=pid or current.get('variant_id')!=vid or (await state.get_data()).get('checkout_quote'))):
+        request=secrets.token_urlsafe(9)
+        await ctx.update_data(restock_choice=[pid,vid,request])
+        await call.message.answer("⚠️ Ganti pilihan saat ini dengan produk dari notifikasi? Catatan dan voucher draft lama akan dibersihkan.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Ganti Pilihan",callback_data=f"stockswitch:{pid}:{vid}:{request}"),
+                InlineKeyboardButton(text="❌ Batal",callback_data="stockstay:"+request)]]))
+        return await safe_callback_notice(call)
+    with closing(db()) as conn:
+        row=conn.execute('SELECT * FROM product_variants WHERE id=? AND product_id=? AND active=1',(vid,pid)).fetchone()
+        product=conn.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+    if not product_is_available(product) or not row or available_stock(row)<1:
+        return await safe_callback_notice(call,'Produk atau variasi sudah tidak tersedia.',show_alert=True)
+    await clear_shop_draft(state)
+    return await variant_detail(call.model_copy(update={'data':f'variant:{vid}'}))
+
+
+@router.callback_query(F.data.startswith('stockstay:'))
+async def keep_shop_draft(call: CallbackQuery):
+    ctx=catalog_context(call)
+    decision=(await ctx.get_data()).get('restock_choice')
+    if not decision or decision[-1]!=call.data.split(':')[-1]:
+        return await safe_callback_notice(call,SHOP_EXPIRED,show_alert=True)
+    await ctx.update_data(restock_choice=None)
+    await safe_edit_or_answer(call,"Pilihan sebelumnya dipertahankan.")
+    await safe_callback_notice(call)
+
+
 class CommandKeyboardMiddleware(BaseMiddleware):
     async def __call__(self,handler,event,data):
         message=event if isinstance(event,Message) else getattr(event,"message",None)
@@ -11502,6 +11906,17 @@ class CommandKeyboardMiddleware(BaseMiddleware):
         if (message is None or str(getattr(message.chat,"type",""))!="private"
                 or message.chat.id!=user_id):
             return await handler(event,data)
+        if (isinstance(event,CallbackQuery) or (event.text or "").startswith("/")
+                or event.text in {"🎁 Voucher","📁 Laporan Stok","💰 Isi Saldo","❓ Cara Order","💬 Hubungi Owner","🧾 Riwayat","🧾 Pesanan Saya"}):
+            scope=catalog_context(event,data.get("state"))
+            try:
+                if (await scope.get_data()).get("catalog_ready"):
+                    await scope.set_data({})
+                    if not (isinstance(event,CallbackQuery) and event.data in ('products','flash','popular')
+                            or isinstance(event,CallbackQuery) and (event.data or '').startswith('productspage:')):
+                        await hide_shop_keyboard_for_callback(event,force=True)
+            except sqlite3.Error:
+                logging.warning("Catalog keyboard cleanup deferred")
         command_context=False
         if isinstance(event,Message):
             command=data.get("command")
@@ -11591,6 +12006,7 @@ class PurchaseRatingMiddleware(BaseMiddleware):
                 'usercancel:','topupcancel:','proofsubmit:','userproofback:','proofback:',
                 'resendorder:','loginproof:','usercomplaint:','usercomplaintcancel:',
                 'preorderdetail:','aqris:u:check:','aqris:u:qr:','aqris:u:cancel:',
+                'payi:u:check:','payi:u:cancel:','payi:u:confirm:','payi:u:keep:',
                 'amonce:status:','amonce:buy','amman:view:','amman:resume:','amman:cancel:')) or value in {'my_orders','verify_join','contact_owner','amman:menu','amman:history','utools:limits'}
             try:
                 if value.startswith(otp_smscode.PREFIX):
@@ -11633,9 +12049,9 @@ router.message.middleware(PurchaseRatingMiddleware())
 router.callback_query.middleware(PurchaseRatingMiddleware())
 
 
-async def refresh_catalog_reply_keyboard(target,view,product_ids):
+async def refresh_catalog_reply_keyboard(target,view,product_ids,page=1):
     return await refresh_shop_reply_keyboard(
-        target,user_reply_menu(view,product_ids=product_ids)
+        target,user_reply_menu(view,product_ids=product_ids,page=page),activate_start=True
     )
 
 
@@ -11880,12 +12296,11 @@ def private_inventory_duplicate(conn, variant_id: int, content: str):
     row=conn.execute(
         """SELECT id,status,order_id
            FROM inventory_items
-           WHERE variant_id=?
-             AND inventory_mode='unique'
+           WHERE inventory_mode='unique'
              AND content_fingerprint=?
            ORDER BY id ASC
            LIMIT 1""",
-        (int(variant_id),fingerprint)
+        (fingerprint,)
     ).fetchone()
     return row
 
@@ -13710,6 +14125,7 @@ def qty_keyboard(variant_id, qty):
             text="🛒 Lanjut Beli",
             callback_data=f"confirm:{variant_id}:1"
         ))
+        kb.row(InlineKeyboardButton(text="🛒 Tambah Keranjang",callback_data=f"cartadd:{variant_id}:1"))
     else:
         kb.row(InlineKeyboardButton(
             text="🔔 Notif Restock",
@@ -13798,9 +14214,9 @@ async def require_family_checkout_gmail(call: CallbackQuery, state: FSMContext,
         "Kirim Gmail yang akan diundang ke Family.\n"
         "Contoh: <code>nama@gmail.com</code>\n\n"
         "Pembayaran belum dibuat dan saldo belum dipotong.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⬅️ Ringkasan Pesanan",callback_data=f"confirm:{variant_id}:{qty}")]
-        ]),parse_mode="HTML"
+        ]),'gmail',**shop_ids(await state.get_data())),parse_mode="HTML"
     )
     await safe_callback_notice(call)
     return False
@@ -14005,6 +14421,8 @@ async def shopping_navigation_exit(user_id: int, state: FSMContext = None):
         conn.commit()
     finally:
         conn.close()
+    if current is None:
+        await clear_shop_draft(state)
     if current is not None:
         data = await state.get_data()
         # Tools credentials and unrelated metadata remain available when returning.
@@ -14086,82 +14504,82 @@ async def start(message: Message, bot: Bot, state: FSMContext = None):
 
 
 
+def put_cart_item(conn,uid,v):
+    conn.execute("""INSERT INTO cart_items(user_id,product_id,variant_id,qty,created_at,added_price)
+        VALUES(?,?,?,1,?,?) ON CONFLICT(user_id,variant_id) DO UPDATE SET qty=1,
+        created_at=excluded.created_at,product_id=excluded.product_id,added_price=excluded.added_price""",
+        (uid,v['product_id'],v['id'],datetime.now().isoformat(timespec='microseconds'),v['price']))
+
+
+def cart_snapshot(conn,uid):
+    return [list(row) for row in conn.execute("""SELECT c.id,COALESCE(c.product_id,v.product_id),c.variant_id,
+        v.price,p.name,v.name,v.sharing_mode,p.product_type,p.fulfillment_mode,c.created_at,c.qty
+        FROM cart_items c LEFT JOIN product_variants v ON v.id=c.variant_id
+        LEFT JOIN products p ON p.id=v.product_id WHERE c.user_id=? ORDER BY c.id""",(uid,))]
+
+
 @router.callback_query(F.data.startswith("cartadd:"))
 async def cart_add(call: CallbackQuery):
-    numbers = callback_positive_numbers(call.data, "cartadd", 2)
-    if not numbers:
-        return await call.answer("Variasi atau jumlah tidak valid.", show_alert=True)
-    variant_id, _ = numbers
-    qty = 1
-
-    conn = db()
-    variant = conn.execute(
-        f"""SELECT v.* FROM product_variants v
-           JOIN products p ON p.id=v.product_id
-           WHERE v.id=? AND v.active=1 AND p.active=1 AND {product_available_sql('p')}""",
-        (variant_id,)
-    ).fetchone()
-    if not variant:
-        conn.close()
-        return await call.answer("Variasi tidak tersedia.", show_alert=True)
-
-    if available_stock(variant) < 1:
-        conn.close()
-        return await call.answer("Stok tidak tersedia.", show_alert=True)
-    conn.execute(
-        """INSERT INTO cart_items(user_id,variant_id,qty,created_at)
-           VALUES(?,?,?,?)
-           ON CONFLICT(user_id,variant_id) DO UPDATE SET
-             qty=excluded.qty, created_at=excluded.created_at""",
-        (call.from_user.id, variant_id, qty, datetime.now().isoformat(timespec="seconds"))
-    )
-    conn.commit()
-    conn.close()
-    await call.answer("Disimpan ke keranjang.", show_alert=True)
+    vid,_=callback_positive_numbers(call.data,"cartadd",2)
+    screen=await catalog_context(call).get_data()
+    with closing(db()) as conn,conn:
+        begin_immediate_retry(conn)
+        v=conn.execute('SELECT * FROM product_variants WHERE id=? AND active=1 AND product_id=?',
+                       (vid,screen['product_id'])).fetchone()
+        p=conn.execute('SELECT * FROM products WHERE id=?',(screen['product_id'],)).fetchone()
+        if v and product_is_available(p) and available_stock(v)>0:
+            put_cart_item(conn,call.from_user.id,v)
+        else:
+            conn.rollback()
+            return await safe_callback_notice(call,'Variasi atau stok tidak tersedia.',show_alert=True)
+    await shop_cart(call)
 
 
 @router.callback_query(F.data == "shop:cart")
 async def shop_cart(call: CallbackQuery):
-    conn = db()
-    rows = conn.execute(
-        f"""SELECT c.*, v.name AS variant_name, v.price, v.stock, v.reserved_stock,
-                  p.name AS product_name
-           FROM cart_items c
-           JOIN product_variants v ON v.id=c.variant_id
-           JOIN products p ON p.id=v.product_id
-           WHERE c.user_id=? AND p.active=1 AND v.active=1 AND {product_available_sql('p')}
-           ORDER BY c.id DESC""",
-        (call.from_user.id,)
-    ).fetchall()
-    conn.close()
-
+    uid=call.from_user.id
+    with closing(db()) as conn:
+        conn.execute('BEGIN')
+        snapshot=cart_snapshot(conn,uid)
+        rows=conn.execute(f"""SELECT c.*,v.name AS variant_name,v.price,v.stock,v.reserved_stock,
+            p.name AS product_name,(v.active=1 AND p.active=1 AND {product_available_sql('p')}
+            AND (c.product_id IS NULL OR c.product_id=p.id)) AS valid FROM cart_items c
+            LEFT JOIN product_variants v ON v.id=c.variant_id LEFT JOIN products p ON p.id=v.product_id
+            WHERE c.user_id=? ORDER BY c.id DESC""",(uid,)).fetchall()
+        last=conn.execute("""SELECT id FROM orders WHERE user_id=? AND status='completed'
+            AND payment_status='paid' AND fulfillment_status='delivered' AND payment_method!='OWNER_FREE'
+            AND NOT EXISTS(SELECT 1 FROM tools_vip_purchases WHERE order_id=orders.id)
+            AND NOT EXISTS(SELECT 1 FROM tools_am_once WHERE order_id=orders.id)
+            ORDER BY id DESC LIMIT 1""",(uid,)).fetchone()
     lines=["🛒 <b>KERANJANG</b>",""]
     kb=InlineKeyboardBuilder()
-    if not rows:
-        lines.append("Keranjang masih kosong.")
-    else:
-        for row in rows:
-            lines.append(
-                f"• {html.escape(row['product_name'])} — {html.escape(row['variant_name'])} × 1"
-            )
-            kb.button(
-                text=f"🛒 Beli {row['product_name']} (1)",
-                callback_data=f"confirm:{row['variant_id']}:1"
-            )
-            kb.button(text="🗑️", callback_data=f"cartremove:{row['variant_id']}")
-    if rows:
-        kb.button(text="💰 Checkout Semua dengan Saldo", callback_data="cartcheckout:wallet")
-    kb.button(text="🔁 Beli Lagi Order Terakhir", callback_data="repeat:last")
-    kb.button(text="🧾 Detail Invoice Terakhir", callback_data="invoice:last")
-    kb.button(text="⬅️ List Produk", callback_data="products")
+    total=0
+    valid=True
+    if not rows:lines.append("Keranjang masih kosong.")
+    for i,row in enumerate(rows,1):
+        name=f"{row['product_name'] or 'Produk lama'} — {row['variant_name'] or 'Tidak tersedia'}"
+        label=f"{i}. {html.escape(name)} × 1"
+        if row['valid'] and available_stock(row)>0:
+            total+=row['price']
+            label+=' • '+rupiah(row['price'])
+            if row['added_price'] not in (None,row['price']):label+=' ⚠️ Harga berubah'
+            kb.button(text=f"🛒 Beli {i}. {name}"[:60],callback_data=f"confirm:{row['variant_id']}:1")
+        else:
+            valid=False
+            label+=' ⚠️ Habis / tidak tersedia'
+        lines.append(label)
+        kb.button(text=f"🗑️ Hapus {i}. {name}"[:60],callback_data=f"cartremove:{row['id']}")
+    if rows and valid:
+        lines.append("\n💵 Total: <b>"+rupiah(total)+"</b>")
+        kb.button(text="💰 Checkout Semua dengan Saldo • "+rupiah(total),callback_data="cartcheckout:wallet")
+    elif rows:lines.append("Hapus item yang tidak tersedia sebelum checkout semua.")
+    if last:kb.button(text="🔁 Beli Lagi Order Terakhir",callback_data=f"repeatitem:{last['id']}")
+    kb.button(text="🧾 Detail Invoice Terakhir",callback_data="invoice:last")
+    kb.button(text="⬅️ List Produk",callback_data="products")
     kb.adjust(1)
-
-    await safe_edit_or_answer(call, 
-        "\n".join(lines)+"\n\n<i>Checkout tetap memakai alur order biasa.</i>",
-        reply_markup=kb.as_markup(),
-        parse_mode="HTML"
-    )
-    await call.answer()
+    await safe_edit_or_answer(call,"\n".join(lines)+"\n\n<i>Checkout tetap memakai alur order biasa.</i>",
+        reply_markup=await shop_screen(call,kb.as_markup(),'cart',items=snapshot),parse_mode="HTML")
+    await safe_callback_notice(call)
 
 
 @router.callback_query(F.data.startswith("cartremove:"))
@@ -14169,11 +14587,10 @@ async def cart_remove(call: CallbackQuery):
     numbers=callback_positive_numbers(call.data, "cartremove")
     if not numbers:
         return await call.answer("Variasi tidak valid.", show_alert=True)
-    variant_id=numbers[0]
+    item_id=numbers[0]
     conn=db()
-    conn.execute("DELETE FROM cart_items WHERE user_id=? AND variant_id=?",(call.from_user.id,variant_id))
+    conn.execute("DELETE FROM cart_items WHERE user_id=? AND id=?",(call.from_user.id,item_id))
     conn.commit(); conn.close()
-    await call.answer("Dihapus dari keranjang.")
     await shop_cart(call)
 
 
@@ -14203,6 +14620,7 @@ async def cart_checkout_wallet(call: CallbackQuery, bot: Bot):
         return await call.answer("Toko sedang maintenance.", show_alert=True)
 
     async with purchase_lock(call.from_user.id):
+        snapshot=await catalog_context(call).get_data()
         conn=db()
         conn.execute("BEGIN IMMEDIATE")
         rows=conn.execute(
@@ -14219,6 +14637,12 @@ async def cart_checkout_wallet(call: CallbackQuery, bot: Bot):
             (call.from_user.id,)
         ).fetchall()
 
+        if (snapshot.get('stage')!='cart' or snapshot.get('items')!=cart_snapshot(conn,call.from_user.id)
+                or len(rows)!=len(snapshot['items']) or any(item[1]!=r['pid'] or item[-1]!=1
+                    for item,r in zip(snapshot['items'],rows))):
+            conn.rollback();conn.close()
+            await safe_callback_notice(call,"Keranjang atau harga berubah. Periksa kembali sebelum membayar.",show_alert=True)
+            return await shop_cart(call)
         if not rows:
             conn.rollback(); conn.close()
             return await call.answer("Keranjang kosong.",show_alert=True)
@@ -14232,10 +14656,10 @@ async def cart_checkout_wallet(call: CallbackQuery, bot: Bot):
                 "Produk Famhead perlu Gmail pembeli sebelum pembayaran.\n"
                 "Lanjutkan melalui ringkasan produk agar Gmail tersimpan dengan benar.\n\n"
                 "Saldo belum dipotong dan isi keranjang tetap tersimpan.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="📧 Lanjut Famhead",callback_data=f"confirm:{family_item['vid']}:{family_qty}")],
                     [InlineKeyboardButton(text="⬅️ Keranjang",callback_data="shop:cart")]
-                ]),parse_mode="HTML"
+                ]), 'cart',items=snapshot['items']),parse_mode="HTML"
             )
             return await safe_callback_notice(call)
 
@@ -14284,6 +14708,8 @@ async def cart_checkout_wallet(call: CallbackQuery, bot: Bot):
                 )
             )
             order_ids.append(cur.lastrowid)
+            conn.execute("UPDATE orders SET shop_token=? WHERE id=?",
+                         (snapshot['token']+':'+str(row['cart_id']),cur.lastrowid))
 
         new_balance=balance-total_all
         conn.execute(
@@ -14292,7 +14718,7 @@ async def cart_checkout_wallet(call: CallbackQuery, bot: Bot):
                ON CONFLICT(user_id) DO UPDATE SET balance=excluded.balance, updated_at=excluded.updated_at""",
             (call.from_user.id,new_balance,now)
         )
-        group_ref=f"CART-{int(time.time())}"
+        group_ref=f"CART-{order_ids[0]}"
         conn.execute(
             """INSERT INTO wallet_ledger(user_id,type,amount,balance_after,reference,note,created_at)
                VALUES(?,?,?,?,?,?,?)""",
@@ -14322,39 +14748,21 @@ async def cart_checkout_wallet(call: CallbackQuery, bot: Bot):
     await call.answer("Checkout keranjang berhasil.")
 
 
-@router.callback_query(F.data == "repeat:last")
-async def repeat_last_order(call: CallbackQuery):
-    conn=db()
-    row=conn.execute(
-        """SELECT * FROM orders
-           WHERE user_id=? AND status='completed'
-           ORDER BY id DESC LIMIT 1""",
-        (call.from_user.id,)
-    ).fetchone()
-    if not row:
-        conn.close()
-        return await call.answer("Belum ada order selesai untuk dibeli lagi.",show_alert=True)
-    variant=conn.execute("SELECT * FROM product_variants WHERE id=? AND active=1",(row["variant_id"],)).fetchone()
-    conn.close()
-    repeat_qty = 1
-    if not variant or available_stock(variant) < repeat_qty:
-        return await call.answer("Produk terakhir sedang tidak tersedia.",show_alert=True)
-
-    await safe_edit_or_answer(call, 
-        "🔁 <b>BELI LAGI</b>\n\n"
-        f"Invoice sebelumnya: <b>{invoice(row['id'])}</b>\n"
-        f"Qty: <b>{repeat_qty}</b>\n\n"
-        "Lanjut menggunakan alur order biasa:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="🛒 Lanjut",
-                callback_data=f"confirm:{row['variant_id']}:{repeat_qty}"
-            )],
-            [InlineKeyboardButton(text="⬅️ Kembali",callback_data="shop:cart")]
-        ]),
-        parse_mode="HTML"
-    )
-    await call.answer()
+@router.callback_query(F.data.startswith("repeatorder:") | F.data.startswith("repeatitem:"))
+async def repeat_last_order(call: CallbackQuery,state: FSMContext):
+    ids=callback_positive_numbers(call.data,call.data.split(':')[0])
+    if not ids:return await safe_callback_notice(call,SHOP_EXPIRED,show_alert=True)
+    with closing(db()) as conn:
+        row=conn.execute("""SELECT v.id,v.stock,v.reserved_stock FROM orders o
+            JOIN product_variants v ON v.id=o.variant_id AND v.product_id=o.product_id
+            JOIN products p ON p.id=o.product_id WHERE o.id=? AND o.user_id=? AND o.status='completed'
+            AND o.payment_status='paid' AND o.fulfillment_status='delivered' AND o.payment_method!='OWNER_FREE'
+            AND v.active=1 AND p.active=1 AND p.product_type NOT IN ('tools_vip','tools_am_once')""",
+            (ids[0],call.from_user.id)).fetchone()
+    if not row or available_stock(row)<1:
+        return await safe_callback_notice(call,"Produk pada invoice tidak tersedia.",show_alert=True)
+    await clear_shop_draft(state)
+    return await render_shop_summary(call,state,row['id'],"🔁 Beli lagi dari "+invoice(ids[0]))
 
 
 @router.callback_query(F.data == "invoice:last")
@@ -14402,43 +14810,52 @@ async def shop_bundles(call: CallbackQuery):
             kb.button(text=f"🛒 {row['name']}",callback_data=f"bundleadd:{row['id']}")
     kb.button(text="⬅️ List Produk",callback_data="products")
     kb.adjust(1)
-    await safe_edit_or_answer(call, "\n".join(lines),reply_markup=kb.as_markup(),parse_mode="HTML")
+    await safe_edit_or_answer(call, "\n".join(lines),reply_markup=await shop_screen(call,kb.as_markup(),'bundles',
+        offers={str(r['id']):[r['product_a'],r['product_b']] for r in rows}),parse_mode="HTML")
     await call.answer()
 
 
-@router.callback_query(F.data.startswith("bundleadd:"))
+@router.callback_query(F.data.startswith("bundleadd:") | F.data.startswith("bundlepick:"))
 async def bundle_add_cart(call: CallbackQuery):
-    numbers=callback_positive_numbers(call.data, "bundleadd")
-    if not numbers:
-        return await call.answer("Paket tidak valid.", show_alert=True)
-    bundle_id=numbers[0]
-    conn=db()
-    bundle=conn.execute("SELECT * FROM bundle_offers WHERE id=? AND active=1",(bundle_id,)).fetchone()
-    if not bundle:
-        conn.close()
-        return await call.answer("Paket tidak tersedia.",show_alert=True)
-
-    added=0
-    for pid in (bundle["product_a"],bundle["product_b"]):
-        product=conn.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
-        if not product_is_available(product):continue
-        variant=conn.execute(
-            """SELECT * FROM product_variants
-               WHERE product_id=? AND active=1
-               ORDER BY id LIMIT 1""",
-            (pid,)
-        ).fetchone()
-        if variant and available_stock(variant)>0:
-            conn.execute(
-                """INSERT INTO cart_items(user_id,variant_id,qty,created_at)
-                   VALUES(?,?,1,?)
-                   ON CONFLICT(user_id,variant_id) DO UPDATE SET qty=1,created_at=excluded.created_at""",
-                (call.from_user.id,variant["id"],datetime.now().isoformat(timespec="seconds"))
-            )
-            added+=1
-    conn.commit(); conn.close()
-    await call.answer(f"{added} produk paket masuk keranjang.",show_alert=True)
-
+    screen=await catalog_context(call).get_data()
+    _,value=call.data.split(':')
+    picking=screen['stage']=='bundle'
+    bid=screen['bid'] if picking else value
+    products=screen['offers'][bid]
+    chosen=screen.get('chosen',[])+([int(value)] if picking else [])
+    options=None
+    with closing(db()) as conn,conn:
+        begin_immediate_retry(conn)
+        bundle=conn.execute("SELECT product_a,product_b FROM bundle_offers WHERE id=? AND active=1",(bid,)).fetchone()
+        selected=[]
+        if bundle and list(bundle)==products:
+            for n,pid in enumerate(products):
+                p=conn.execute('SELECT * FROM products WHERE id=?',(pid,)).fetchone()
+                variants=conn.execute('SELECT * FROM product_variants WHERE active=1 AND product_id=? ORDER BY id',(pid,)).fetchall()
+                if not product_is_available(p) or not variants:break
+                if len(chosen)<=n:
+                    if len(variants)>1:
+                        options=(p['name'],[v for v in variants if available_stock(v)>0 and v['id'] not in chosen])
+                        break
+                    chosen.append(variants[0]['id'])
+                v=next((v for v in variants if v['id']==chosen[n] and available_stock(v)>0),None)
+                if not v:break
+                selected.append(v)
+        if len(selected)==2 and len(set(chosen))==2:
+            for v in selected:put_cart_item(conn,call.from_user.id,v)
+        elif not options or not options[1]:
+            conn.rollback()
+            return await safe_callback_notice(call,'Paket tidak lengkap atau stok habis. Keranjang tidak diubah.',show_alert=True)
+    if options:
+        name,variants=options
+        kb=InlineKeyboardBuilder()
+        for v in variants:
+            kb.button(text=f"{v['name']} • {rupiah(v['price'])}",callback_data=f"bundlepick:{v['id']}")
+        kb.button(text='⬅️ Kembali',callback_data='shop:bundles')
+        kb.adjust(1)
+        return await safe_edit_or_answer(call,'🎁 Pilih variasi '+html.escape(name),
+            reply_markup=await shop_screen(call,kb.as_markup(),'bundle',offers=screen['offers'],bid=bid,chosen=chosen))
+    await shop_cart(call)
 
 
 def payment_transaction_callback(data: str, prefix: str):
@@ -14512,7 +14929,7 @@ async def payment_proof_back(call: CallbackQuery, state: FSMContext):
         conn=None
         try:
             conn=db()
-            row=conn.execute("""SELECT o.*,p.name AS product_name,v.name AS variant_name
+            row=conn.execute("""SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
                 FROM orders o LEFT JOIN products p ON p.id=o.product_id
                 LEFT JOIN product_variants v ON v.id=o.variant_id
                 WHERE o.id=? AND o.user_id=?""",(entity_id,call.from_user.id)).fetchone()
@@ -14753,10 +15170,7 @@ async def payment_proof_exit_to_menu(message: Message, state: FSMContext, bot: B
     F.text.regexp(r"^[0-9]{1,6}$")
 )
 async def payment_proof_exit_to_product_number(message: Message, state: FSMContext, bot: Bot):
-    """Product shortcut numbers also exit proof-upload mode safely."""
-    clear_payment_proof_session(message.from_user.id)
-    await state.clear()
-    return await reply_menu_product_number(message, bot)
+    return await message.answer("📤 Kirim foto atau dokumen bukti pembayaran untuk invoice ini. Angka tidak mengubah pesanan.")
 
 
 @router.message(
@@ -23342,7 +23756,7 @@ async def owner_free_history(call: CallbackQuery):
 
     conn=db()
     rows=conn.execute(
-        """SELECT o.*,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -24110,12 +24524,9 @@ async def _show_product_list_locked(call, title, filter_sql="", *, page: int = 1
     view=view if view in {"all","popular","flash"} else "all"
     conn=None
     failed=False
-    previous_view="all"
-    previous_ids=None
     try:
         await shopping_navigation_exit(call.from_user.id,state)
         context=catalog_context(call,state)
-        previous_view,previous_ids=catalog_selection_snapshot(await context.get_data())
         canonical_filter=product_view_filter(view)
         extra_filter=str(filter_sql or "").strip()
         filter_sql=canonical_filter if not extra_filter or extra_filter==canonical_filter else (
@@ -24125,19 +24536,17 @@ async def _show_product_list_locked(call, title, filter_sql="", *, page: int = 1
         if view=="flash":
             expire_finished_flash_sales(conn)
             conn.commit()
+        conn.execute("BEGIN")
         order_sql=product_list_order_sql(conn)
         selected=conn.execute(
-            f"SELECT id FROM products WHERE active=1 {filter_sql} ORDER BY {order_sql}"
+            f"SELECT * FROM products WHERE active=1 {filter_sql} ORDER BY {order_sql}"
         ).fetchall()
         product_ids=[int(row["id"]) for row in selected]
         global_number_map={product_id:index for index,product_id in enumerate(product_ids,start=1)}
         total=len(product_ids)
         total_pages=max(1,(total+PRODUCTS_PAGE_SIZE-1)//PRODUCTS_PAGE_SIZE)
         page=max(1,min(int(page or 1),total_pages))
-        rows=conn.execute(
-            f"SELECT * FROM products WHERE active=1 {filter_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
-            (PRODUCTS_PAGE_SIZE,(page-1)*PRODUCTS_PAGE_SIZE)
-        ).fetchall()
+        rows=selected[(page-1)*PRODUCTS_PAGE_SIZE:page*PRODUCTS_PAGE_SIZE]
         stock_map=product_stock_map(conn,filter_sql)
     except sqlite3.Error:
         logging.exception("Product list could not be loaded")
@@ -24165,7 +24574,7 @@ async def _show_product_list_locked(call, title, filter_sql="", *, page: int = 1
                   f"⏳ Terdekat berakhir: <b>{nearest_text}</b>\n\n"+text)
     keyboard=products_keyboard(page,total_pages,view,products=rows,
         stock_map=stock_map,global_number_map=global_number_map)
-    snapshot={"catalog_view":view,"catalog_product_ids":product_ids,
+    snapshot={"catalog_view":view,"catalog_product_ids":product_ids,"catalog_version":2,"catalog_page":page,
               "catalog_rendered_at":int(time.time()),"catalog_ready":False}
     try:
         await context.set_data(snapshot)
@@ -24174,10 +24583,7 @@ async def _show_product_list_locked(call, title, filter_sql="", *, page: int = 1
         if isinstance(call,Message):
             return await call.answer("Daftar produk belum bisa dimuat. Silakan coba lagi.")
         return await safe_callback_notice(call,"Daftar produk belum bisa dimuat. Silakan coba lagi.",show_alert=True)
-    if previous_view!=view or (
-        previous_ids is not None and previous_ids[:25]!=product_ids[:25]
-    ):
-        await refresh_catalog_reply_keyboard(call,view,product_ids)
+    await refresh_catalog_reply_keyboard(call,view,product_ids,page)
     if isinstance(call,Message):
         rendered=await call.answer(text,reply_markup=keyboard,parse_mode="HTML")
     else:
@@ -24366,7 +24772,7 @@ async def product_detail(call: CallbackQuery):
     await safe_edit_or_answer(
         call,
         text,
-        reply_markup=kb.as_markup(),
+        reply_markup=await shop_screen(call,kb.as_markup(),'product',product_id=product_id),
         parse_mode="HTML"
     )
     await safe_callback_notice(call)
@@ -24387,7 +24793,7 @@ async def back_product(call: CallbackQuery):
     await safe_edit_or_answer(
         call,
         product_card(product) + "\n\nPilih variasi:",
-        reply_markup=variants_keyboard(product["id"]),
+        reply_markup=await shop_screen(call,variants_keyboard(product["id"]),'product',product_id=product['id']),
         parse_mode="HTML"
     )
     await call.answer()
@@ -24410,7 +24816,7 @@ async def variant_detail(call: CallbackQuery):
     await safe_edit_or_answer(
         call,
         variant_card(product, variant, 1),
-        reply_markup=qty_keyboard(variant_id, 1),
+        reply_markup=await shop_screen(call,qty_keyboard(variant_id, 1),'variant',product_id=product['id'],variant_id=variant_id),
         parse_mode="HTML"
     )
     await call.answer()
@@ -24439,7 +24845,7 @@ async def change_qty(call: CallbackQuery):
 
     await safe_edit_or_answer(call, 
         variant_card(product, variant, qty),
-        reply_markup=qty_keyboard(variant_id, qty),
+        reply_markup=await shop_screen(call,qty_keyboard(variant_id, qty),'variant',product_id=product['id'],variant_id=variant_id),
         parse_mode="HTML"
     )
 
@@ -24524,7 +24930,14 @@ async def confirm_order(call: CallbackQuery, state: FSMContext):
     if not numbers:
         return await call.answer("Variasi atau jumlah tidak valid.", show_alert=True)
     variant_id, _ = numbers
+    return await render_shop_summary(call,state,variant_id)
+
+
+async def render_shop_summary(call,state,variant_id,notice=""):
     qty = 1
+    async def warn(text):
+        if isinstance(call,Message):return await call.answer(text)
+        return await safe_callback_notice(call,text,show_alert=True)
 
     conn = db()
     variant = conn.execute(
@@ -24537,11 +24950,11 @@ async def confirm_order(call: CallbackQuery, state: FSMContext):
     ).fetchone() if variant else None
     conn.close()
 
-    if not variant or not product:
-        return await call.answer("Produk tidak tersedia.", show_alert=True)
+    if not variant or not product_is_available(product):
+        return await warn("Produk tidak tersedia.")
 
     if available_stock(variant) < qty:
-        return await call.answer("Stok tidak mencukupi.", show_alert=True)
+        return await warn("Stok tidak mencukupi.")
 
     unit = effective_unit_price(variant, qty)
     total = unit * qty
@@ -24551,6 +24964,8 @@ async def confirm_order(call: CallbackQuery, state: FSMContext):
         int(checkout_data.get("checkout_variant_id", 0) or 0) == variant_id
         and int(checkout_data.get("checkout_qty", 0) or 0) == qty
     )
+    if same_checkout and checkout_data.get('checkout_quote',{}).get('product_id')!=product['id']:
+        return await warn(SHOP_EXPIRED)
     if same_checkout:
         await state.update_data(
             checkout_variant_id=variant_id,
@@ -24561,7 +24976,7 @@ async def confirm_order(call: CallbackQuery, state: FSMContext):
             checkout_variant_id=variant_id,
             checkout_qty=qty,
             checkout_note="",
-            checkout_voucher_code="",
+            checkout_voucher_code="",checkout_voucher_discount=None,checkout_voucher_variant_id=0,
             checkout_voucher_rejected=False,
             checkout_voucher_error='',
             family_gmail=""
@@ -24572,6 +24987,22 @@ async def confirm_order(call: CallbackQuery, state: FSMContext):
     family_gmail=str(checkout_data.get("family_gmail","") or "").strip()
     voucher_code = str(checkout_data.get("checkout_voucher_code", "") or "").strip().upper()
 
+    try:
+        voucher_code,discount=checkout_discount_from_state(checkout_data,call.from_user.id,product['id'],variant_id,total)
+    except VoucherCheckoutError as exc:
+        voucher_code,discount='',0
+        notice+='\n⚠️ '+str(exc)
+        await state.update_data(checkout_voucher_code='',checkout_voucher_discount=None,
+            checkout_voucher_variant_id=0,checkout_voucher_rejected=False,checkout_voucher_error='')
+    quote=dict(token=secrets.token_urlsafe(16),user_id=call.from_user.id,
+        scope=SQLiteFSMStorage._storage_key(catalog_context(call,state).key),
+        chat_id=(call if isinstance(call,Message) else call.message).chat.id,
+        product_id=product['id'],variant_id=variant_id,product=product['name'],variant=variant['name'],
+        mode=product['fulfillment_mode'],type=product['product_type'],sharing=variant['sharing_mode'],
+        unit=unit,qty=qty,subtotal=total,voucher=voucher_code,discount=discount,
+        total=max(0,total-discount),expires=time.time()+1800)
+    await state.update_data(checkout_quote=quote,checkout_voucher_discount=discount if voucher_code else None,
+                            checkout_voucher_variant_id=variant_id if voucher_code else 0)
     note_line = (
         f"📝 Catatan: <b>{html.escape(saved_note[:80])}</b>\n"
         if saved_note else "📝 Catatan: <i>Belum diisi</i>\n"
@@ -24586,24 +25017,27 @@ async def confirm_order(call: CallbackQuery, state: FSMContext):
         else ("📧 Gmail Family: <i>Wajib diisi sebelum pembayaran</i>\n" if product_is_famhead(product) else "")
     )
 
-    await safe_edit_or_answer(
-        call,
+    text = (
         "🛒 <b>RINGKASAN PESANAN</b>\n\n"
         f"📦 Produk: <b>{html.escape(product['name'])}</b>\n"
         f"🧩 Variasi: <b>{html.escape(variant['name'])}</b>\n"
-        f"🔐 Jenis: <b>{'Sharing' if variant_is_sharing(variant) else 'Private / Unique'}</b>\n"
+        f"🔐 Jenis: <b>{'Famhead' if product_is_famhead(product) else 'Pre-Order' if product_is_preorder(product) else 'Sharing' if variant_is_sharing(variant) else 'Private / Unique'}</b>\n"
         f"🔢 Qty: <b>{qty}</b>\n"
         f"💰 Harga/unit: <b>{rupiah(unit)}</b>\n"
         f"💵 Subtotal: <b>{rupiah(total)}</b>\n"
         f"{voucher_line}"
+        f"💸 Diskon: <b>{rupiah(discount)}</b>\n"
+        f"💵 Total: <b>{rupiah(quote['total'])}</b>\n"
         f"{family_line}"
         f"{note_line}\n"
-        "Periksa pesanan sebelum melanjutkan ke pembayaran.",
-        reply_markup=checkout_transaction_keyboard(variant_id, qty),
-        parse_mode="HTML"
+        "Periksa pesanan sebelum melanjutkan ke pembayaran."
     )
-    await call.answer()
-
+    if notice:text=html.escape(notice.strip())+"\n\n"+text
+    kb=await shop_screen(call,checkout_transaction_keyboard(variant_id,qty),'summary',
+                         product_id=product['id'],variant_id=variant_id,quote_token=quote['token'])
+    if isinstance(call,Message):return await call.answer(text,reply_markup=kb,parse_mode="HTML")
+    await safe_edit_or_answer(call,text,reply_markup=kb,parse_mode="HTML")
+    await safe_callback_notice(call)
 
 
 @router.callback_query(F.data.startswith("checkoutpay:"))
@@ -24640,9 +25074,9 @@ async def checkout_go_payment(call: CallbackQuery, state: FSMContext):
             "Kirim Gmail yang akan diundang ke Family.\n"
             "Contoh: <code>nama@gmail.com</code>\n\n"
             "Pembayaran baru dapat dilanjutkan setelah Gmail valid.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="⬅️ Kembali",callback_data=f"confirm:{variant_id}:{qty}")]
-            ]),
+            ]),'gmail',**shop_ids(await state.get_data())),
             parse_mode="HTML"
         )
         return await safe_callback_notice(call)
@@ -24665,9 +25099,11 @@ async def checkout_go_payment(call: CallbackQuery, state: FSMContext):
     await safe_edit_or_answer(
         call,
         "💳 <b>PILIH METODE PEMBAYARAN</b>\n\n"
+        f"📦 {html.escape(product['name'])} • {html.escape(variant['name'])} × 1\n"
+        f"💵 Total: <b>{rupiah(data['checkout_quote']['total'])}</b>\n"
         f"{extra_text}"
         "Pilih metode pembayaran:",
-        reply_markup=payment_method_keyboard(variant_id, qty),
+        reply_markup=await shop_screen(call,payment_method_keyboard(variant_id,qty),'payment',**shop_ids(data)),
         parse_mode="HTML"
     )
     await safe_callback_notice(call)
@@ -24675,6 +25111,7 @@ async def checkout_go_payment(call: CallbackQuery, state: FSMContext):
 
 @router.message(CheckoutState.waiting_family_gmail)
 async def checkout_family_gmail_input(message: Message, state: FSMContext):
+    if not await valid_shop_input(message,state,'gmail'):return
     data=await state.get_data()
     variant_id=int(data.get("checkout_variant_id",0) or 0)
     qty=1
@@ -24698,22 +25135,7 @@ async def checkout_family_gmail_input(message: Message, state: FSMContext):
     await state.update_data(family_gmail=gmail, checkout_qty=1)
     await state.set_state(None)
 
-    rows=[
-        [InlineKeyboardButton(text="💳 Lanjut Pembayaran",callback_data=f"checkoutpay:{variant_id}:{qty}")]
-    ]
-    btn=owner_contact_button()
-    if btn:
-        rows.append([btn])
-    rows.append([InlineKeyboardButton(text="⬅️ Ringkasan Pesanan",callback_data=f"confirm:{variant_id}:{qty}")])
-
-    await message.answer(
-        "✅ <b>GMAIL BERHASIL DISIMPAN</b>\n\n"
-        f"📦 Produk: <b>{html.escape(str(product['name']))}</b>\n"
-        f"📧 Gmail: <b>{html.escape(gmail)}</b>\n\n"
-        "Pastikan Gmail benar sebelum melanjutkan pembayaran.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-        parse_mode="HTML"
-    )
+    return await render_shop_summary(message,state,variant_id,"✅ Gmail berhasil disimpan.")
 
 
 @router.callback_query(F.data.startswith("checkoutcancel:"))
@@ -24736,13 +25158,13 @@ async def checkout_cancel_flow(call: CallbackQuery, state: FSMContext):
 
     if not variant or not product:
         return await call.answer("Produk tidak ditemukan.", show_alert=True)
-    await state.clear()
+    await clear_shop_draft(state)
     if variant and product:
         await safe_edit_or_answer(
             call,
             "❌ <b>CHECKOUT DIBATALKAN</b>\n\n"
             "Belum ada order yang dibuat dan stok belum direservasi.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=[
                 [
                     InlineKeyboardButton(
                         text="⬅️ Kembali ke Produk",
@@ -24753,7 +25175,7 @@ async def checkout_cancel_flow(call: CallbackQuery, state: FSMContext):
                     InlineKeyboardButton(text="🛍️ List Produk",callback_data="products"),
                     InlineKeyboardButton(text="🏠 Menu",callback_data="home")
                 ]
-            ]),
+            ]),'cancelled',product_id=product['id'],variant_id=variant_id),
             parse_mode="HTML"
         )
     else:
@@ -24792,14 +25214,14 @@ async def checkout_note_add(call: CallbackQuery, state: FSMContext):
         "<i>Mohon gunakan profil nomor 2 jika tersedia.\n"
         "Jika ada pilihan region, pilih Indonesia.</i>\n\n"
         "Catatan ini bersifat opsional dan maksimal 500 karakter.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="⬅️ Kembali",
                     callback_data=f"confirm:{variant_id}:{qty}"
                 )
             ]
-        ]),
+        ]),'note',**shop_ids(await state.get_data())),
         parse_mode="HTML"
     )
     await call.answer()
@@ -24807,11 +25229,14 @@ async def checkout_note_add(call: CallbackQuery, state: FSMContext):
 
 @router.message(CheckoutState.waiting_note)
 async def checkout_note_input(message: Message, state: FSMContext):
+    if not await valid_shop_input(message,state,'note'):return
     data = await state.get_data()
     variant_id = int(data.get("checkout_variant_id", 0))
     qty = 1
 
     note = (message.text or "").strip()
+    if '[famhead gmail]' in note.lower():
+        return await message.answer("Masukkan Gmail hanya melalui langkah Gmail Famhead.")
     if not note:
         return await message.answer("❌ Catatan tidak boleh kosong. Kirim teks catatan.")
 
@@ -24823,13 +25248,7 @@ async def checkout_note_input(message: Message, state: FSMContext):
     await state.update_data(checkout_note=note, checkout_qty=1)
     await state.set_state(None)
 
-    await message.answer(
-        "✅ <b>CATATAN DISIMPAN</b>\n\n"
-        f"<blockquote>{html.escape(note)}</blockquote>\n\n"
-        "Pilih metode pembayaran:",
-        reply_markup=payment_method_keyboard(variant_id, qty),
-        parse_mode="HTML"
-    )
+    return await render_shop_summary(message,state,variant_id,"✅ Catatan berhasil disimpan.")
 
 
 @router.callback_query(F.data.startswith("checkoutnote:skip:"))
@@ -24849,13 +25268,8 @@ async def checkout_note_skip(call: CallbackQuery, state: FSMContext):
     )
     await state.set_state(None)
 
-    await safe_edit_or_answer(call, 
-        "💳 <b>PILIH METODE PEMBAYARAN</b>\n\n"
-        "Pilih metode pembayaran:",
-        reply_markup=payment_method_keyboard(variant_id, qty),
-        parse_mode="HTML"
-    )
-    await call.answer()
+    return await render_shop_summary(call,state,variant_id)
+
 
 @router.callback_query(F.data.startswith("payselect:"))
 async def payment_select(call: CallbackQuery):
@@ -24874,7 +25288,7 @@ async def payment_select(call: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("paymanual:"))
-async def payment_manual_select(call: CallbackQuery):
+async def payment_manual_select(call: CallbackQuery,state: FSMContext):
     numbers=callback_positive_numbers(call.data,"paymanual",2)
     message=getattr(call,"message",None)
     if (not numbers or message is None or str(message.chat.type)!="private"
@@ -24884,7 +25298,7 @@ async def payment_manual_select(call: CallbackQuery):
         return await safe_callback_notice(call,"Produk tidak tersedia.",show_alert=True)
     await safe_edit_or_answer(call,
         "💳 <b>PAY MANUAL</b>\n\nPilih metode pembayaran.",
-        reply_markup=manual_payment_method_keyboard(numbers[0],1),parse_mode="HTML")
+        reply_markup=await shop_screen(call,manual_payment_method_keyboard(numbers[0],1),'manual',**shop_ids(await state.get_data())),parse_mode="HTML")
     await safe_callback_notice(call)
 
 
@@ -25002,6 +25416,7 @@ async def process_wallet_order(call: CallbackQuery, bot: Bot, state: FSMContext)
             order_id,new_balance=commit_wallet_product_order(
                 conn,call.from_user.id,call.from_user.username or '',product,variant,qty,unit,subtotal,total,
                 checkout_note,voucher_code,discount_amount)
+            bind_shop_order(conn,order_id,checkout_data)
             conn.commit()
         except WalletProductOrderError as exc:
             conn.rollback();conn.close()
@@ -25052,7 +25467,7 @@ async def process_wallet_order(call: CallbackQuery, bot: Bot, state: FSMContext)
             reply_markup=transaction_done_keyboard(order_id),
             parse_mode="HTML"
         )
-        await state.clear()
+        await clear_shop_draft(state)
         await call.answer("Pembayaran berhasil.")
 
 
@@ -25076,12 +25491,12 @@ async def checkout_voucher_prompt(call: CallbackQuery, state: FSMContext):
         "Kirim kode voucher.\n"
         "Contoh: <code>HEMAT10</code>\n\n"
         "Kirim <code>RESET</code> untuk melepas voucher.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        reply_markup=await shop_screen(call,InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(
                 text="⬅️ Kembali",
-                callback_data=f"checkoutnote:skip:{variant_id}:{qty}"
+                callback_data=f"confirm:{variant_id}:{qty}"
             )]
-        ]),
+        ]),'voucher',**shop_ids(await state.get_data())),
         parse_mode="HTML"
     )
     await call.answer()
@@ -25095,11 +25510,12 @@ async def checkout_voucher_clear(call: CallbackQuery,state: FSMContext):
     await state.update_data(checkout_voucher_code='',checkout_voucher_discount=None,checkout_voucher_variant_id=0,
                             checkout_voucher_rejected=False,checkout_voucher_error='')
     await state.set_state(None)
-    return await checkout_go_payment(call.model_copy(update={'data':f'checkoutpay:{numbers[0]}:1'}),state)
+    return await render_shop_summary(call,state,numbers[0])
 
 
 @router.message(CheckoutState.waiting_voucher)
 async def checkout_voucher_input(message: Message, state: FSMContext):
+    if not await valid_shop_input(message,state,'voucher'):return
     data = await state.get_data()
     variant_id = int(data.get("checkout_variant_id", 0))
     qty = 1
@@ -25109,10 +25525,7 @@ async def checkout_voucher_input(message: Message, state: FSMContext):
         await state.update_data(checkout_qty=1, checkout_voucher_code="",checkout_voucher_discount=None,checkout_voucher_variant_id=0,
                                 checkout_voucher_rejected=False,checkout_voucher_error='')
         await state.set_state(None)
-        return await message.answer(
-            "✅ Voucher dilepas.",
-            reply_markup=payment_method_keyboard(variant_id, qty)
-        )
+        return await render_shop_summary(message,state,variant_id,"Voucher direset.")
 
     conn = db()
     variant = conn.execute("SELECT * FROM product_variants WHERE id=? AND active=1", (variant_id,)).fetchone()
@@ -25140,16 +25553,7 @@ async def checkout_voucher_input(message: Message, state: FSMContext):
                             checkout_voucher_rejected=False,checkout_voucher_error='')
     await state.set_state(None)
 
-    await message.answer(
-        "✅ <b>VOUCHER DITERAPKAN</b>\n\n"
-        f"🎟️ {html.escape(code)}\n"
-        f"💸 Diskon: <b>-{rupiah(discount)}</b>\n"
-        f"💵 Total: <b>{rupiah(max(0, subtotal-discount))}</b>\n\n"
-        "Pilih metode pembayaran:",
-        reply_markup=payment_method_keyboard(variant_id, qty),
-        parse_mode="HTML"
-    )
-
+    return await render_shop_summary(message,state,variant_id,"✅ Voucher berhasil diterapkan.")
 
 
 @router.callback_query(F.data.startswith("processbank:"))
@@ -25176,7 +25580,15 @@ async def process_bank_order(call: CallbackQuery, bot: Bot, state: FSMContext, b
             show_alert=True
         )
 
+    if bank_account_id is not None:
+        screen=await catalog_context(call,state).get_data()
+        current=await state.get_data()
+        if (screen.get('stage')!='manual' or screen.get('token')!=current.get('checkout_bank_screen')
+                or screen.get('variant_id')!=variant_id or screen.get('expires',0)<=time.time()):
+            return await safe_callback_notice(call,SHOP_EXPIRED,show_alert=True)
     if bank_account_id is None and len(BANK_ACCOUNTS.active()) > 1:
+        screen=await catalog_context(call,state).get_data()
+        await state.update_data(checkout_bank_screen=screen.get('token'))
         await BANK_ACCOUNTS.choices(call, {"flow":"order", "variant_id":variant_id, "qty":requested_qty}, state)
         return await safe_callback_notice(call)
 
@@ -25311,6 +25723,7 @@ async def process_bank_order(call: CallbackQuery, bot: Bot, state: FSMContext, b
             )
         )
         order_id = cur.lastrowid
+        bind_shop_order(conn,order_id,checkout_data)
 
         try:
             BANK_ACCOUNTS.capture(conn, "order", order_id, selected_bank["id"])
@@ -25403,7 +25816,7 @@ async def process_bank_order(call: CallbackQuery, bot: Bot, state: FSMContext, b
             except Exception:
                 pass
 
-        await state.clear()
+        await clear_shop_draft(state)
         await call.answer("Pesanan transfer rekening dibuat.")
 
 
@@ -25461,6 +25874,7 @@ async def process_binance_order(call: CallbackQuery, bot: Bot, state: FSMContext
                 (call.from_user.id,call.from_user.username or '',product['id'],variant_id,1,unit,unit,'pending',
                  'BINANCE_PAY','unpaid',note,0,amount,1,'',datetime.now(timezone.utc).isoformat(timespec='seconds'),voucher,discount))
             order_id=int(cur.lastrowid)
+            bind_shop_order(conn,order_id,data)
             BINANCE_PAY.snapshot(conn,order_id,amount)
             if not verify_saved_payment_method(conn,order_id,'BINANCE_PAY'):
                 raise binance_pay.BinancePayError('Metode invoice tidak sesuai. Coba kembali.')
@@ -25470,7 +25884,7 @@ async def process_binance_order(call: CallbackQuery, bot: Bot, state: FSMContext
             return await safe_callback_notice(call,'Invoice Binance Pay belum dapat dibuat. Pilih metode lain atau hubungi owner.',show_alert=True)
         finally:
             conn.close()
-        await state.clear()
+        await clear_shop_draft(state)
         await render_binance_order(call,order_id,str(product['name']),str(variant['name']))
         await safe_callback_notice(call,'Invoice Binance Pay dibuat.')
         if ADMIN_ID:
@@ -25610,6 +26024,7 @@ async def process_order(call: CallbackQuery, bot: Bot, state: FSMContext):
             )
         )
         order_id = cur.lastrowid
+        bind_shop_order(conn,order_id,checkout_data)
 
         if not verify_saved_payment_method(conn, order_id, "QRIS"):
             conn.rollback()
@@ -25656,7 +26071,7 @@ async def process_order(call: CallbackQuery, bot: Bot, state: FSMContext):
             "💳 <b>TRANSAKSI PENDING</b>\n\n"
             f"🧾 Invoice: <b>{inv}</b>\n"
             "💠 Pembayaran: <b>QRIS Manual</b>\n"
-            f"📦 Produk: {product['name']} — {variant['name']}\n"
+            f"📦 Produk: {html.escape(product['name'])} — {html.escape(variant['name'])}\n"
             f"🔢 Jumlah: <b>{qty}</b>\n"
             f"💰 Subtotal: <b>{rupiah(subtotal)}</b>\n"
             f"{voucher_text}"
@@ -25710,7 +26125,7 @@ async def process_order(call: CallbackQuery, bot: Bot, state: FSMContext):
                     "🔔 <b>ORDER BARU / MENUNGGU BAYAR</b>\n\n"
                     f"🧾 {inv}\n"
                     f"👤 {user}\n"
-                    f"📦 {product['name']} — {variant['name']}\n"
+                    f"📦 {html.escape(product['name'])} — {html.escape(variant['name'])}\n"
                     f"🔢 Qty: {qty}\n"
                     f"💰 Subtotal: {rupiah(subtotal)}\n"
                     f"{owner_voucher_text}"
@@ -25726,7 +26141,7 @@ async def process_order(call: CallbackQuery, bot: Bot, state: FSMContext):
             except Exception:
                 pass
 
-        await state.clear()
+        await clear_shop_draft(state)
         await call.answer("Pesanan dibuat dan stok direservasi.")
 
 
@@ -25877,6 +26292,7 @@ async def process_auto_order(call: CallbackQuery, bot: Bot, state: FSMContext):
             )
         )
         order_id = cur.lastrowid
+        bind_shop_order(conn,order_id,checkout_data)
 
         if not verify_saved_payment_method(conn, order_id, "AUTO_QRIS"):
             conn.rollback()
@@ -25978,7 +26394,7 @@ async def process_auto_order(call: CallbackQuery, bot: Bot, state: FSMContext):
                 parse_mode="HTML"
             )
 
-        await state.clear()
+        await clear_shop_draft(state)
         await call.answer("QR otomatis berhasil dibuat.")
 
 
@@ -26022,7 +26438,7 @@ async def render_user_history_page(call, page: int = 1, state: FSMContext = None
         offset=(page-1)*USER_HISTORY_PAGE_SIZE
 
         rows=conn.execute(
-            f"""SELECT o.*,p.name AS product_name,v.name AS variant_name,
+            f"""SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name,
                        EXISTS(
                            SELECT 1 FROM reviews r WHERE r.order_id=o.id
                        ) AS reviewed
@@ -26085,7 +26501,7 @@ async def render_user_history_page(call, page: int = 1, state: FSMContext = None
                 f"{icon} <b>{invoice(row['id'])}</b> • {rating_html_excerpt(display_status,100)}\n"
                 f"📦 {rating_html_excerpt(row['product_name'] or 'Produk',150)} — "
                 f"{rating_html_excerpt(row['variant_name'] or 'Standard',100)}\n"
-                f"💰 {rupiah(row['payment_total'] or row['total'])}{rating_text}\n"
+                f"💰 {rupiah(order_display_total(row))}{rating_text}\n"
                 f"🕒 {rating_html_excerpt(format_wib_datetime(raw_time,compact=True),70)}"
             )
 
@@ -26131,7 +26547,7 @@ async def history_latest(call: CallbackQuery, state: FSMContext = None):
         conn=db()
         cutoff=user_final_order_cutoff_iso()
         order=conn.execute(
-            f"""SELECT o.*,p.name AS product_name,v.name AS variant_name
+            f"""SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
                 FROM orders o
                 LEFT JOIN products p ON p.id=o.product_id
                 LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -26178,7 +26594,7 @@ async def user_order_detail(call: CallbackQuery, state: FSMContext = None):
     try:
         conn=db()
         order=conn.execute(
-            """SELECT o.*,p.name AS product_name,v.name AS variant_name
+            """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
                FROM orders o
                LEFT JOIN products p ON p.id=o.product_id
                LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -26284,7 +26700,7 @@ async def user_check_transaction_status(call: CallbackQuery):
         conn=db()
         if entity=="order":
             row=conn.execute(
-                """SELECT o.*,p.name AS product_name,v.name AS variant_name
+                """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
                    FROM orders o
                    LEFT JOIN products p ON p.id=o.product_id
                    LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -26495,12 +26911,7 @@ async def resend_last_delivery(call: CallbackQuery, bot: Bot):
         await safe_callback_notice(call)
         return await am_once_existing(call, once)
     try:
-        await send_delivery_payload(
-            bot,
-            call.from_user.id,
-            order["id"],
-            order["delivery_text"]
-        )
+        await resend_shop_order(bot,call.from_user.id,order['id'])
         await call.answer("✅ Akun dikirim ulang.")
     except Exception:
         await call.answer(
@@ -26540,7 +26951,7 @@ async def resend_order_delivery(call: CallbackQuery, bot: Bot):
         return await am_once_existing(call, once)
     await safe_callback_notice(call,"Mengirim ulang akun...")
     try:
-        await send_delivery_payload(bot,call.from_user.id,order_id,order["delivery_text"])
+        await resend_shop_order(bot,call.from_user.id,order_id)
     except Exception:
         return await safe_callback_notice(call,"Pengiriman ulang gagal. Coba kembali nanti.",show_alert=True)
     await safe_callback_notice(call,"✅ Akun dikirim ulang.")
@@ -27931,7 +28342,8 @@ async def owner_qris_upload_invalid(message: Message):
         parse_mode="HTML"
     )
 
-@router.message(F.photo)
+# The login proof handler below must receive its own screenshots even with a pending payment.
+@router.message(F.photo, ~StateFilter(LoginProofState.waiting_photo))
 async def payment_proof_photo_recovery(message: Message, state: FSMContext, bot: Bot):
     if is_owner(message.from_user.id):
         return
@@ -27967,7 +28379,7 @@ async def payment_proof_photo_recovery(message: Message, state: FSMContext, bot:
     )
 
 
-@router.message(F.document)
+@router.message(F.document, ~StateFilter(LoginProofState.waiting_photo))
 async def payment_proof_document_recovery(message: Message, state: FSMContext, bot: Bot):
     if is_owner(message.from_user.id):
         return
@@ -28010,7 +28422,7 @@ async def payment_proof_document_recovery(message: Message, state: FSMContext, b
     )
 
 
-@router.message(F.photo)
+@router.message(F.photo, ~StateFilter(LoginProofState.waiting_photo))
 async def owner_qris_photo_recovery(message: Message, state: FSMContext):
     if not is_owner(message.from_user.id):
         return
@@ -28028,7 +28440,7 @@ async def owner_qris_photo_recovery(message: Message, state: FSMContext):
     )
 
 
-@router.message(F.document)
+@router.message(F.document, ~StateFilter(LoginProofState.waiting_photo))
 async def owner_qris_document_recovery(message: Message, state: FSMContext, bot: Bot):
     if not is_owner(message.from_user.id):
         return
@@ -28223,18 +28635,37 @@ async def owner_resend_selected(call: CallbackQuery, bot: Bot):
         return await call.answer("Data akun order tidak tersedia.", show_alert=True)
 
     try:
-        await send_delivery_payload(
-            bot,
-            order["user_id"],
-            order_id,
-            order["delivery_text"]
-        )
+        if not recent_action_allowed(f'ownerresend:{order_id}',3):
+            return await call.answer('Sedang diproses.',show_alert=True)
+        if order['fulfillment_status']=='delivered':
+            await resend_shop_order(bot,order['user_id'],order_id)
+        else:
+            if order['shop_sending']:
+                return await safe_edit_or_answer(call,
+                    '⚠️ Telegram belum memastikan penerimaan akun. Periksa dengan pembeli terlebih dahulu.',
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                        text='Pembeli belum menerima • Kirim ulang',
+                        callback_data=f"retryshop:{order_id}:{order['shop_sending']}")]]))
+            if not await fulfill_order(order_id,bot):raise ValueError('Belum terkirim')
         await call.answer("✅ Akun dikirim ulang ke user.", show_alert=True)
     except Exception:
         await call.answer(
             "❌ Pengiriman ulang gagal. Coba lagi setelah koneksi normal.",
             show_alert=True
         )
+
+
+@router.callback_query(F.data.startswith("retryshop:"))
+async def owner_retry_shop(call: CallbackQuery,bot: Bot):
+    parts=call.data.split(':')
+    if not is_owner(call.from_user.id) or len(parts)!=3 or not call.message or call.message.chat.id!=call.from_user.id:
+        return await safe_callback_notice(call,"Akses ditolak.",show_alert=True)
+    with closing(db()) as conn,conn:
+        changed=conn.execute("""UPDATE orders SET shop_sending=NULL WHERE id=? AND shop_sending=?
+            AND fulfillment_status='send_failed' AND COALESCE(delivery_text,'')!='' AND COALESCE(preorder_status,'')='' AND payment_status='paid'""",tuple(parts[1:])).rowcount
+    if not changed:return await safe_callback_notice(call,"Status sudah berubah.",show_alert=True)
+    ok=await fulfill_order(int(parts[1]),bot)
+    await safe_callback_notice(call,"Terkirim." if ok else "Periksa status pengiriman.",show_alert=True)
 
 
 def owner_cancel_orders_keyboard():
@@ -28662,7 +29093,7 @@ async def owner_pending_orders(call: CallbackQuery):
 
     conn=db()
     rows=conn.execute(
-        """SELECT o.*, p.name AS product_name, v.name AS variant_name
+        """SELECT o.*, COALESCE(o.shop_product,p.name) AS product_name, COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -28693,7 +29124,7 @@ async def owner_pending_orders(call: CallbackQuery):
                 f"🔢 {int(row['qty'] or 0)} • 👤 <code>{int(row['user_id'])}</code>\n"
                 f"💳 Payment: <b>{html.escape(row['payment_status'] or '-')}</b> • "
                 f"Fulfillment: <b>{html.escape(row['fulfillment_status'] or '-')}</b>\n"
-                f"💰 {rupiah(row['payment_total'] or row['total'])} • "
+                f"💰 {rupiah(order_display_total(row))} • "
                 f"🕒 {html.escape(format_wib_datetime(row['created_at'] or '-',compact=True))}"
             )
 
@@ -28754,11 +29185,11 @@ async def owner_pending_order_add_stock(call: CallbackQuery, state: FSMContext):
     conn=db()
     row=conn.execute(
         """SELECT o.id,o.payment_status,o.fulfillment_status,
-                  v.name AS variant_name,p.name AS product_name
+                  COALESCE(o.shop_variant,v.name) AS variant_name,COALESCE(o.shop_product,p.name) AS product_name
            FROM orders o
            LEFT JOIN product_variants v ON v.id=o.variant_id
            LEFT JOIN products p ON p.id=o.product_id
-           WHERE o.id=? AND o.variant_id=?""",
+           WHERE o.id=? AND o.variant_id=? AND v.product_id=o.product_id""",
         (order_id,variant_id)
     ).fetchone()
     conn.close()
@@ -28769,22 +29200,7 @@ async def owner_pending_order_add_stock(call: CallbackQuery, state: FSMContext):
     if row["payment_status"]!="paid" or row["fulfillment_status"]=="delivered":
         return await call.answer("Order ini tidak membutuhkan stok.",show_alert=True)
 
-    await state.update_data(stock_variant_id=variant_id)
-    await state.set_state(OwnerState.stock_add_items)
-
-    await safe_edit_or_answer(
-        call,
-        "📦 <b>TAMBAH STOK UNTUK ORDER PENDING</b>\n\n"
-        f"🧾 {invoice(order_id)}\n"
-        f"📦 {html.escape(row['product_name'] or 'Produk lama')}\n"
-        f"🧩 {html.escape(row['variant_name'] or 'Varian lama')}\n\n"
-        "Kirim isi akun bebas format.\n"
-        "<b>Satu pesan = satu akun = satu stok.</b>\n\n"
-        "Setelah akun masuk, bot otomatis mencoba fulfillment order pending.",
-        reply_markup=back_owner("owner:pending_orders"),
-        parse_mode="HTML"
-    )
-    await safe_callback_notice(call)
+    return await owner_stock_target_qty(call.model_copy(update={"data":f"ownerstocktarget:{variant_id}:1"}),state,quick=True)
 
 
 @router.callback_query(F.data.startswith("pendingcancel:"))
@@ -28843,7 +29259,7 @@ async def owner_verify_payments(call: CallbackQuery):
 
     conn=db()
     rows=conn.execute(
-        """SELECT o.*, p.name AS product_name, v.name AS variant_name
+        """SELECT o.*, COALESCE(o.shop_product,p.name) AS product_name, COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -28880,7 +29296,7 @@ async def owner_verify_payments(call: CallbackQuery):
                 f"👤 <code>{int(row['user_id'])}</code>\n"
                 f"📦 {html.escape(row['product_name'] or 'Produk lama')} — "
                 f"{html.escape(row['variant_name'] or 'Varian lama')}\n"
-                f"💰 {rupiah(row['payment_total'] or row['total'])}\n"
+                f"💰 {rupiah(order_display_total(row))}\n"
                 f"📎 Bukti: <b>{html.escape(proof_type)}</b>\n"
                 f"🔎 Review: <b>{html.escape(row['payment_review_status'] or '-')}</b>"
             )
@@ -28920,7 +29336,7 @@ async def owner_verify_payment_view(call: CallbackQuery, bot: Bot):
 
     conn=db()
     row=conn.execute(
-        """SELECT o.*, p.name AS product_name, v.name AS variant_name
+        """SELECT o.*, COALESCE(o.shop_product,p.name) AS product_name, COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -28945,7 +29361,7 @@ async def owner_verify_payment_view(call: CallbackQuery, bot: Bot):
         f"📦 {html.escape(row['product_name'] or 'Produk lama')} — "
         f"{html.escape(row['variant_name'] or 'Varian lama')}\n"
         f"🔢 {int(row['qty'] or 0)}\n"
-        f"💰 Tagihan: <b>{rupiah(row['payment_total'] or row['total'])}</b>\n"
+        f"💰 Tagihan: <b>{rupiah(order_display_total(row))}</b>\n"
         f"💳 Status: <b>{html.escape(row['payment_status'] or '-')}</b>\n"
         f"📎 Bukti: <b>{html.escape((row['payment_proof_type'] or row['proof_file_type'] or '-'))}</b>\n"
         f"🔎 Review: <b>{html.escape(row['payment_review_status'] or '-')}</b>"
@@ -29201,7 +29617,7 @@ async def owner_success_history(call: CallbackQuery):
 
     conn=db()
     rows=conn.execute(
-        """SELECT o.*,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -29234,7 +29650,7 @@ async def owner_success_history(call: CallbackQuery):
                 f"👤 <code>{int(row['user_id'])}</code>\n"
                 f"📦 {html.escape(row['product_name'] or 'Produk lama')} — "
                 f"{html.escape(row['variant_name'] or 'Standard')}\n"
-                f"💰 {rupiah(row['payment_total'] or row['total'])}\n"
+                f"💰 {rupiah(order_display_total(row))}\n"
                 f"🕒 {html.escape(format_wib_datetime(verified_at,compact=True))}"
             )
 
@@ -29300,7 +29716,7 @@ async def render_owner_orders_page(call: CallbackQuery, page: int = 1):
     offset=(page-1)*OWNER_ORDERS_PAGE_SIZE
 
     rows=conn.execute(
-        """SELECT o.*,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -29340,7 +29756,7 @@ async def render_owner_orders_page(call: CallbackQuery, page: int = 1):
                 f"📦 {html.escape(str(row['product_name'] or 'Produk lama'))} — "
                 f"{html.escape(str(row['variant_name'] or 'Standard'))}\n"
                 f"🔢 {int(row['qty'] or 0)} • 💰 {rupiah(row['total'])}\n"
-                f"💳 Transfer: {rupiah(row['payment_total'] or row['total'])}\n"
+                f"💳 Transfer: {rupiah(order_display_total(row))}\n"
                 f"🕒 {html.escape(format_wib_datetime(raw_time,compact=True))}"
             )
         lines.extend(["",f"<i>{STORE_FOOTER}</i>"])
@@ -30542,22 +30958,31 @@ async def owner_stock_add(call: CallbackQuery, state: FSMContext):
         return await call.answer("Akses ditolak.", show_alert=True)
 
     variant_id = int(call.data.split(":")[2])
-    await state.update_data(stock_variant_id=variant_id)
-    await state.set_state(OwnerState.stock_add_items)
-
-    await safe_edit_or_answer(
-        call,
-        "➕ <b>TAMBAH AKUN</b>\n\n"
-        "Kirim <b>teks akun bebas</b> dari owner.\n"
-        "Semua isi pesan akan disimpan <b>utuh sebagai 1 akun / 1 stok</b>.\n\n"
-        "Boleh banyak baris, boleh ada email, password, catatan, atau format apa pun.\n"
-        "Tidak perlu tanda | dan tidak ada format khusus.",
-        reply_markup=back_owner("owner:back_products"),
-        parse_mode="HTML"
-    )
-    await call.answer()
+    return await owner_stock_target_qty(call.model_copy(update={"data":f"ownerstocktarget:{variant_id}:1"}),state,quick=True)
 
 
+def stock_destination(vid,conn=None):
+    if conn is None:
+        with closing(db()) as opened:return stock_destination(vid,opened)
+    row=conn.execute("""SELECT p.id,p.name,v.id,v.name FROM product_variants v
+        JOIN products p ON p.id=v.product_id WHERE v.id=? AND p.active=1 AND v.active=1
+        AND p.fulfillment_mode!='preorder' AND p.product_type NOT IN ('famhead','tools_vip','tools_am_once')""",(vid,)).fetchone()
+    return list(row) if row else None
+
+
+def stock_label(dest):
+    return f"📦 {html.escape(dest[1])} • 🧩 {html.escape(dest[3])} (ID {dest[2]})\n"
+
+
+def stock_input_valid(conn,data,vid,mode):
+    dest=stock_destination(vid,conn)
+    return (dest and dest==data.get('stock_dest') and data.get('stock_until',0)>time.time()
+        and not conn.execute("""SELECT 1 FROM inventory_items WHERE variant_id=? AND status IN ('available','allocated')
+            AND inventory_mode!=? LIMIT 1""",(vid,mode)).fetchone()
+        and not conn.execute("""SELECT 1 FROM orders o JOIN product_variants v ON v.id=o.variant_id
+            WHERE o.variant_id=? AND v.sharing_mode!=? AND (o.stock_reserved=1 OR (o.payment_status='paid'
+            AND o.fulfillment_status!='delivered' AND o.status='paid_pending_delivery')) LIMIT 1""",
+            (vid,int(mode=='sharing'))).fetchone())
 
 
 @router.message(OwnerState.stock_duplicate_count)
@@ -30585,10 +31010,15 @@ async def owner_stock_duplicate_count_input(message: Message, state: FSMContext)
             reply_markup=owner_products_menu()
         )
 
+    dest=stock_destination(variant_id)
+    if not dest or dest!=data.get('stock_dest'):
+        await state.clear()
+        return await message.answer("Tujuan stok berubah. Buka ulang varian.")
     await state.update_data(stock_duplicate_qty=int(qty))
     await state.set_state(OwnerState.stock_duplicate_content)
 
     await message.answer(
+        stock_label(dest)+
         "🔁 <b>KIRIM AKUN SEKALI</b>\n\n"
         f"Jumlah: <b>{int(qty)} stok</b>\n\n"
         "Sekarang kirim isi akun satu kali.\n"
@@ -30642,6 +31072,9 @@ async def owner_stock_duplicate_content_input(message: Message, state: FSMContex
                 reply_markup=owner_products_menu()
             )
 
+        if not stock_input_valid(conn,data,variant_id,'sharing'):
+            conn.rollback();conn.close();await state.clear()
+            return await message.answer("⚠️ Tujuan stok, sesi, atau mode akun tidak sesuai. Stok tidak diubah. Buka ulang variasi.")
         old_available=available_stock(variant)
 
         same_before=conn.execute(
@@ -31865,7 +32298,7 @@ async def owner_complete_order(call: CallbackQuery, state: FSMContext):
     await state.clear()
     conn = db()
     rows = conn.execute(
-        """SELECT o.*, p.name AS product_name, v.name AS variant_name
+        """SELECT o.*, COALESCE(o.shop_product,p.name) AS product_name, COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -31880,7 +32313,7 @@ async def owner_complete_order(call: CallbackQuery, state: FSMContext):
     kb = InlineKeyboardBuilder()
     for row in rows:
         kb.button(
-            text=f"✅ {invoice(row['id'])} • {rupiah(row['payment_total'] or row['total'])}",
+            text=f"✅ {invoice(row['id'])} • {rupiah(order_display_total(row))}",
             callback_data=f"verifyorder:{row['id']}"
         )
     kb.button(text="⬅️ Kembali", callback_data="owner:menu_orders")
@@ -32000,7 +32433,7 @@ async def owner_search_orders_input(message: Message, state: FSMContext):
         clauses.append("LOWER(COALESCE(o.username,''))=LOWER(?)")
         params.append(username)
 
-    sql="""SELECT o.*,p.name AS product_name,v.name AS variant_name
+    sql="""SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -32020,7 +32453,7 @@ async def owner_search_orders_input(message: Message, state: FSMContext):
                 f"👤 @{html.escape(row['username'] or '-')} • <code>{row['user_id']}</code>\n"
                 f"📦 {html.escape(row['product_name'] or 'Produk lama')} — "
                 f"{html.escape(row['variant_name'] or '-')}\n"
-                f"💰 {rupiah(row['payment_total'] or row['total'])}"
+                f"💰 {rupiah(order_display_total(row))}"
             )
 
     await message.answer(
@@ -32230,21 +32663,18 @@ async def reply_menu_product_number(message: Message, bot: Bot, state: FSMContex
     product_ids=None
     try:
         context=catalog_context(message,state)
-        view,product_ids=catalog_selection_snapshot(await context.get_data())
+        current=await context.get_data()
+        view,product_ids=catalog_selection_snapshot(current)
+        if current.get('stage'):
+            return await message.answer("⚠️ Silakan pilih variasi melalui tombol yang tersedia.\n\nUntuk mengganti produk, silakan kembali ke List Produk.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏷️ List Produk",callback_data="products")]]))
         mark_user_verified(message.from_user.id,message.from_user.username or "")
         conn=db()
         filter_sql=product_view_filter(view)
-        if product_ids is not None:
-            if index<=len(product_ids):
-                product=conn.execute(
-                    f"SELECT * FROM products WHERE id=? AND active=1 {filter_sql}",
-                    (product_ids[index-1],)
-                ).fetchone()
-        else:
-            order_sql=product_list_order_sql(conn)
+        if index<=len(product_ids):
             product=conn.execute(
-                f"SELECT * FROM products WHERE active=1 {filter_sql} "
-                f"ORDER BY {order_sql} LIMIT 1 OFFSET ?",(index-1,)
+                f"SELECT * FROM products WHERE id=? AND active=1 {filter_sql}",
+                (product_ids[index-1],)
             ).fetchone()
         if product:
             variants=conn.execute(
@@ -32257,10 +32687,10 @@ async def reply_menu_product_number(message: Message, bot: Bot, state: FSMContex
         if conn is not None:conn.close()
     if failed:
         return await message.answer("Produk belum bisa dibuka. Silakan coba lagi.")
-    if not product:
+    if not product_is_available(product):
         callback={"all":"products","popular":"popular","flash":"flash"}[view]
         return await message.answer(
-            "❌ Nomor produk tidak tersedia atau daftar sudah berubah. Buka daftar terbaru untuk memilih kembali.",
+            "⚠️ Daftar produk telah diperbarui.\nSilakan buka kembali List Produk.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="🔄 Buka Daftar Terbaru",callback_data=callback)
             ]])
@@ -32303,7 +32733,7 @@ async def reply_menu_product_number(message: Message, bot: Bot, state: FSMContex
 
     await message.answer(
         text,
-        reply_markup=kb.as_markup(),
+        reply_markup=await shop_screen(message,kb.as_markup(),'product',product_id=product['id']),
         parse_mode="HTML"
     )
 
@@ -32409,7 +32839,7 @@ async def submit_rating(call: CallbackQuery, state: FSMContext):
         conn=db()
         conn.execute("BEGIN IMMEDIATE")
         order=conn.execute(
-            """SELECT o.*,p.name AS product_name,v.name AS variant_name FROM orders o
+            """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name FROM orders o
                LEFT JOIN products p ON p.id=o.product_id
                LEFT JOIN product_variants v ON v.id=o.variant_id
                WHERE o.id=? AND o.user_id=? AND o.status='completed'
@@ -34288,6 +34718,8 @@ async def owner_db_health(call: CallbackQuery):
         f"Negative reserved: <b>{report['negative_reserved']}</b>",
         f"Demo isolation: <b>{'AMAN' if demo_ok else 'BERMASALAH'}</b>",
     ]
+    with closing(db()) as conn:
+        lines.extend(shop_relationship_audit(conn))
     if demo_issues:
         lines.extend([""]+[f"• {html.escape(x)}" for x in demo_issues[:5]])
 
@@ -35341,48 +35773,7 @@ async def owner_stock_bulk_qty(call: CallbackQuery, state: FSMContext):
     if qty < 2 or qty > 500:
         return await call.answer("Jumlah harus 2–500.", show_alert=True)
 
-    conn = db()
-    variant = conn.execute(
-        """SELECT v.id,v.name,p.name AS product_name
-           FROM product_variants v
-           JOIN products p ON p.id=v.product_id
-           WHERE v.id=? AND v.active=1 AND p.active=1""",
-        (variant_id,)
-    ).fetchone()
-    conn.close()
-    if not variant:
-        return await call.answer("Varian tidak ditemukan.", show_alert=True)
-
-    session_id = stock_bulk_session_start(
-        call.from_user.id,
-        variant_id,
-        qty
-    )
-
-    await state.clear()
-    await state.update_data(
-        stock_variant_id=variant_id,
-        stock_bulk_session_id=session_id,
-        stock_bulk_target_qty=qty
-    )
-    await state.set_state(OwnerState.stock_bulk_unique_collect)
-
-    await safe_edit_or_answer(
-        call,
-        "📥 <b>MASUKKAN AKUN 1/{}</b>\n\n"
-        "Kirim akun pertama sekarang.\n"
-        "Format bebas dan boleh multi-baris.\n\n"
-        "Setiap <b>pesan</b> yang Anda kirim dihitung sebagai <b>1 akun / 1 stok</b>.\n\n"
-        "🚫 Akun duplikat akan ditolak.".format(qty),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="❌ Batalkan Tambah Stok",
-                callback_data=f"ownerstockbulkcancel:{session_id}"
-            )]
-        ]),
-        parse_mode="HTML"
-    )
-    await safe_callback_notice(call)
+    return await owner_stock_target_qty(call.model_copy(update={"data":f"ownerstocktarget:{variant_id}:{qty}"}),state)
 
 
 @router.callback_query(F.data.startswith("ownerstockbulkcustom:"))
@@ -35395,20 +35786,7 @@ async def owner_stock_bulk_custom(call: CallbackQuery, state: FSMContext):
     except Exception:
         return await call.answer("Varian tidak valid.", show_alert=True)
 
-    await state.clear()
-    await state.update_data(stock_variant_id=variant_id)
-    await state.set_state(OwnerState.stock_bulk_unique_count)
-
-    await safe_edit_or_answer(
-        call,
-        "✏️ <b>CUSTOM JUMLAH STOK</b>\n\n"
-        "Kirim jumlah akun berbeda yang ingin ditambahkan.\n"
-        "Batas: <b>2–500</b>.\n\n"
-        "Contoh: <code>7</code>, <code>13</code>, atau <code>100</code>.",
-        reply_markup=back_owner(f"ownerstockbulk:{variant_id}"),
-        parse_mode="HTML"
-    )
-    await safe_callback_notice(call)
+    return await owner_stock_target_custom(call,state)
 
 
 @router.callback_query(F.data.startswith("ownerstockbulkcancel:"))
@@ -35499,13 +35877,14 @@ async def owner_stock_bulk_custom_input(message: Message, state: FSMContext):
     ).fetchone()
     conn.close()
 
-    if not variant:
+    dest=stock_destination(variant_id)
+    if not variant or not dest or dest!=data.get('stock_dest') or data.get('stock_until',0)<=time.time():
         await state.clear()
         return await message.answer("❌ Varian tidak ditemukan.")
 
     await state.clear()
     await state.update_data(
-        stock_variant_id=variant_id,
+        stock_variant_id=variant_id,stock_dest=dest,stock_until=time.time()+3600,
         stock_unified_mode=True,
         stock_target_qty=qty,
         stock_session_added=0
@@ -35513,6 +35892,7 @@ async def owner_stock_bulk_custom_input(message: Message, state: FSMContext):
     await state.set_state(OwnerState.stock_bulk_unique_collect)
 
     await message.answer(
+        stock_label(dest)+
         "📥 <b>MASUKKAN AKUN 1/{}</b>\n\n"
         "Kirim akun pertama sekarang.\n"
         "Isi akun bebas dan boleh multi-baris.\n\n"
@@ -35619,6 +35999,9 @@ async def owner_stock_bulk_collect(message: Message, state: FSMContext, bot: Bot
             conn.rollback(); conn.close(); await state.clear()
             return await message.answer("❌ Varian tidak ditemukan atau sudah nonaktif.")
 
+        if not stock_input_valid(conn,data,variant_id,'unique'):
+            conn.rollback();conn.close();await state.clear()
+            return await message.answer("⚠️ Tujuan stok, sesi, atau mode akun tidak sesuai. Stok tidak diubah. Buka ulang variasi.")
         old_available=available_stock(variant)
 
         fingerprint=inventory_content_fingerprint(content)
@@ -35753,6 +36136,7 @@ async def owner_stock_bulk_collect(message: Message, state: FSMContext, bot: Bot
         )
 
     await message.answer(
+        stock_label(data["stock_dest"])+
         "✅ <b>AKUN {}/{}</b> TERSIMPAN\n\n"
         "📈 Stok bertambah: <b>1</b>\n"
         f"📦 Stok tersedia sekarang: <b>{new_available}</b>\n\n"
@@ -35794,7 +36178,7 @@ async def owner_stock_duplicate_begin(call: CallbackQuery, state: FSMContext):
         return await call.answer("Varian tidak ditemukan.",show_alert=True)
 
     await state.clear()
-    await state.update_data(stock_variant_id=variant_id)
+    await state.update_data(stock_variant_id=variant_id,stock_dest=stock_destination(variant_id),stock_until=time.time()+3600,stock_kind="sharing")
 
     await safe_edit_or_answer(
         call,
@@ -35825,6 +36209,11 @@ async def owner_stock_duplicate_qty(call: CallbackQuery, state: FSMContext):
     if qty < 2 or qty > 500:
         return await call.answer("Jumlah harus 2 sampai 500.",show_alert=True)
 
+    data=await state.get_data()
+    dest=stock_destination(variant_id)
+    if not dest or ((data.get('stock_kind')!='sharing' or data.get('stock_variant_id')!=variant_id or data.get('stock_dest')!=dest
+            or data.get('stock_until',0)<=time.time())):
+        return await safe_callback_notice(call,"Tujuan stok berubah. Buka ulang varian.",show_alert=True)
     await state.update_data(
         stock_variant_id=variant_id,
         stock_duplicate_qty=qty
@@ -35833,6 +36222,7 @@ async def owner_stock_duplicate_qty(call: CallbackQuery, state: FSMContext):
 
     await safe_edit_or_answer(
         call,
+        stock_label(dest)+
         "🔁 <b>KIRIM AKUN SEKALI</b>\n\n"
         f"Jumlah: <b>{qty} stok</b>\n\n"
         "Sekarang kirim isi akun satu kali.\n"
@@ -35854,11 +36244,17 @@ async def owner_stock_duplicate_custom(call: CallbackQuery, state: FSMContext):
     except Exception:
         return await call.answer("Varian tidak valid.",show_alert=True)
 
+    data=await state.get_data()
+    dest=stock_destination(variant_id)
+    if not dest or ((data.get('stock_kind')!='sharing' or data.get('stock_variant_id')!=variant_id or data.get('stock_dest')!=dest
+            or data.get('stock_until',0)<=time.time())):
+        return await safe_callback_notice(call,"Tujuan stok berubah. Buka ulang varian.",show_alert=True)
     await state.update_data(stock_variant_id=variant_id)
     await state.set_state(OwnerState.stock_duplicate_count)
 
     await safe_edit_or_answer(
         call,
+        stock_label(dest)+
         "✏️ <b>JUMLAH DUPLIKAT CUSTOM</b>\n\n"
         "Kirim jumlah stok yang ingin dibuat.\n"
         "Contoh: <code>7</code>, <code>25</code>, atau <code>100</code>.\n\n"
@@ -35899,7 +36295,7 @@ async def owner_stock_unified_begin(call: CallbackQuery, state: FSMContext):
         return
 
     await state.clear()
-    await state.update_data(stock_variant_id=variant_id)
+    await state.update_data(stock_variant_id=variant_id,stock_dest=stock_destination(variant_id),stock_until=time.time()+3600,stock_kind="unique")
 
     await safe_edit_or_answer(
         call,
@@ -35943,7 +36339,7 @@ async def owner_stock_unified_begin(call: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data.startswith("ownerstocktarget:"))
-async def owner_stock_target_qty(call: CallbackQuery, state: FSMContext):
+async def owner_stock_target_qty(call: CallbackQuery, state: FSMContext,quick=False):
     if not is_owner(call.from_user.id):
         return await deny_owner_callback(call)
 
@@ -35970,9 +36366,14 @@ async def owner_stock_target_qty(call: CallbackQuery, state: FSMContext):
     if not variant:
         return await call.answer("Varian tidak ditemukan.",show_alert=True)
 
+    data=await state.get_data()
+    dest=stock_destination(variant_id)
+    if not dest or (not quick and (data.get('stock_kind')!='unique' or data.get('stock_variant_id')!=variant_id or data.get('stock_dest')!=dest
+            or data.get('stock_until',0)<=time.time())):
+        return await safe_callback_notice(call,"Tujuan stok berubah. Buka ulang varian.",show_alert=True)
     await state.clear()
     await state.update_data(
-        stock_variant_id=variant_id,
+        stock_variant_id=variant_id,stock_dest=dest,stock_until=time.time()+3600,
         stock_unified_mode=True,
         stock_target_qty=qty,
         stock_session_added=0
@@ -35981,6 +36382,7 @@ async def owner_stock_target_qty(call: CallbackQuery, state: FSMContext):
 
     await safe_edit_or_answer(
         call,
+        stock_label(dest)+
         "📥 <b>MASUKKAN AKUN 1/{}</b>\n\n"
         "Kirim akun pertama sekarang.\n"
         "Isi akun bebas dan boleh multi-baris.\n\n"
@@ -36008,15 +36410,21 @@ async def owner_stock_target_custom(call: CallbackQuery, state: FSMContext):
     except Exception:
         return await call.answer("Varian tidak valid.",show_alert=True)
 
+    data=await state.get_data()
+    dest=stock_destination(variant_id)
+    if not dest or ((data.get('stock_kind')!='unique' or data.get('stock_variant_id')!=variant_id or data.get('stock_dest')!=dest
+            or data.get('stock_until',0)<=time.time())):
+        return await safe_callback_notice(call,"Tujuan stok berubah. Buka ulang varian.",show_alert=True)
     await state.clear()
     await state.update_data(
-        stock_variant_id=variant_id,
+        stock_variant_id=variant_id,stock_dest=dest,stock_until=time.time()+3600,
         stock_target_custom_mode=True
     )
     await state.set_state(OwnerState.stock_bulk_unique_count)
 
     await safe_edit_or_answer(
         call,
+        stock_label(dest)+
         "✏️ <b>JUMLAH AKUN</b>\n\n"
         "Kirim jumlah akun berbeda yang ingin dimasukkan.\n"
         "Batas: <b>1–500 akun</b>.\n\n"
@@ -36043,6 +36451,8 @@ async def owner_stock_target_cancel(call: CallbackQuery, state: FSMContext):
         variant_id=0
 
     data=await state.get_data()
+    if data.get('stock_variant_id')!=variant_id:
+        return await safe_callback_notice(call,"Sesi stok sudah berubah.",show_alert=True)
     added=int(data.get("stock_session_added",0) or 0)
     target=int(data.get("stock_target_qty",0) or 0)
     await state.clear()
@@ -36581,7 +36991,7 @@ async def user_login_proof_start(call: CallbackQuery, state: FSMContext):
 
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -36608,7 +37018,8 @@ async def user_login_proof_start(call: CallbackQuery, state: FSMContext):
         call,
         "📸 <b>KIRIM BUKTI LOGIN</b>\n\n"
         f"🧾 Invoice: <b>{invoice(order_id)}</b>\n"
-        f"📦 Produk: <b>{html.escape(str(row['product_name'] or '-'))}</b>\n\n"
+        f"📦 Produk: <b>{html.escape(str(row['product_name'] or '-'))}</b>\n"
+        f"🧩 Variasi: <b>{html.escape(str(row['variant_name'] or '-'))}</b>\n\n"
         "Setelah berhasil login/aktif, kirim <b>screenshot profil atau halaman status premium</b>.\n\n"
         "Screenshot ini disimpan sebagai bukti kondisi awal jika ada claim di kemudian hari.\n"
         "⚠️ Jangan tampilkan password, OTP, kode recovery, atau data rahasia.",
@@ -36640,7 +37051,7 @@ async def user_login_proof_photo(message: Message, state: FSMContext, bot: Bot):
 
     conn=db(); begin_immediate_retry(conn)
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.product_type,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.product_type,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -36702,7 +37113,7 @@ async def user_complaint_start(call: CallbackQuery, state: FSMContext):
 
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.product_type,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.product_type,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -36815,7 +37226,7 @@ async def user_complaint_reason(message: Message, state: FSMContext, bot: Bot):
     conn=db()
     begin_immediate_retry(conn)
     order=conn.execute(
-        """SELECT o.*,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o
            LEFT JOIN products p ON p.id=o.product_id
            LEFT JOIN product_variants v ON v.id=o.variant_id
@@ -37711,8 +38122,8 @@ async def owner_preorder_detail(call: CallbackQuery):
     order_id=numbers[0]
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.fulfillment_mode,p.preorder_estimate,
-                  p.preorder_instructions,p.product_type,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.fulfillment_mode,p.preorder_estimate,
+                  p.preorder_instructions,p.product_type,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id
            WHERE o.id=?""",(order_id,)
@@ -37757,7 +38168,7 @@ async def owner_preorder_process(call: CallbackQuery, bot: Bot):
 
     conn=db(); begin_immediate_retry(conn)
     row=conn.execute(
-        """SELECT o.*,p.fulfillment_mode,p.product_type,p.name AS product_name
+        """SELECT o.*,p.fulfillment_mode,p.product_type,COALESCE(o.shop_product,p.name) AS product_name
            FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=?""",
         (order_id,)
     ).fetchone()
@@ -37817,7 +38228,7 @@ async def owner_family_invited(call: CallbackQuery, bot: Bot):
 
     conn=db(); begin_immediate_retry(conn)
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.product_type,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.product_type,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id
            WHERE o.id=?""",(order_id,)
@@ -37828,6 +38239,9 @@ async def owner_family_invited(call: CallbackQuery, bot: Bot):
     if row["payment_status"]!="paid":
         conn.rollback(); conn.close()
         return await call.answer("Pembayaran belum lunas.",show_alert=True)
+    if row["status"]!="completed":
+        issue=shop_binding_issue(conn,row)
+        if issue:return await hold_shop_order(conn,row,bot,issue)
     if row["status"]=="completed" or row["preorder_status"]=="completed" or row["fulfillment_status"]=="delivered":
         conn.rollback(); conn.close()
         return await call.answer("Order sudah selesai.",show_alert=True)
@@ -37915,7 +38329,7 @@ async def user_family_confirm(call: CallbackQuery, bot: Bot):
 
     conn=db(); begin_immediate_retry(conn)
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.product_type
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.product_type
            FROM orders o JOIN products p ON p.id=o.product_id
            WHERE o.id=? AND o.user_id=?""",
         (order_id,int(call.from_user.id))
@@ -37926,6 +38340,9 @@ async def user_family_confirm(call: CallbackQuery, bot: Bot):
     if row["payment_status"]!="paid":
         conn.rollback(); conn.close()
         return await call.answer("Pembayaran belum lunas.",show_alert=True)
+    if row["status"]!="completed":
+        issue=shop_binding_issue(conn,row)
+        if issue:return await hold_shop_order(conn,row,bot,issue)
     if row["status"]=="completed" or row["preorder_status"]=="completed" or row["fulfillment_status"]=="delivered":
         conn.rollback(); conn.close()
         return await call.answer("Pesanan sudah selesai.",show_alert=True)
@@ -38022,7 +38439,7 @@ async def user_family_issue_reason(message: Message, state: FSMContext, bot: Bot
 
     conn=db(); begin_immediate_retry(conn)
     row=conn.execute(
-        """SELECT o.*,p.name AS product_name,p.product_type,v.name AS variant_name
+        """SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,p.product_type,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id
            WHERE o.id=? AND o.user_id=?""",
@@ -38075,6 +38492,26 @@ async def user_family_issue_reason(message: Message, state: FSMContext, bot: Bot
     )
 
 
+def preorder_retry_controls(oid,claim):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="Pembeli belum menerima • Ulangi",callback_data=f"retryorderpo:{oid}:{claim}")]])
+
+
+@router.callback_query(F.data.startswith("retryorderpo:"))
+async def owner_retry_preorder(call: CallbackQuery,state: FSMContext):
+    if not is_owner(call.from_user.id) or not call.message or call.message.chat.id!=call.from_user.id:
+        return await deny_owner_callback(call)
+    parts=call.data.split(':')
+    if len(parts)!=3:return await safe_callback_notice(call,"Pilihan tidak valid.")
+    with closing(db()) as conn,conn:
+        changed=conn.execute("""UPDATE orders SET shop_sending=NULL WHERE id=? AND shop_sending=?
+            AND payment_status='paid' AND fulfillment_status!='delivered'
+            AND EXISTS(SELECT 1 FROM products p WHERE p.id=orders.product_id AND p.fulfillment_mode='preorder'
+            AND p.product_type!='famhead')""",tuple(parts[1:])).rowcount
+    if not changed:return await safe_callback_notice(call,"Status sudah berubah.")
+    return await owner_preorder_deliver_begin(call.model_copy(update={'data':f'preorderdeliver:{parts[1]}'}),state)
+
+
 @router.callback_query(F.data.startswith("preorderdeliver:"))
 async def owner_preorder_deliver_begin(call: CallbackQuery, state: FSMContext):
     if not is_owner(call.from_user.id):
@@ -38086,7 +38523,7 @@ async def owner_preorder_deliver_begin(call: CallbackQuery, state: FSMContext):
 
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.fulfillment_mode,p.product_type,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,p.fulfillment_mode,p.product_type,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id WHERE o.id=?""",
         (order_id,)
@@ -38104,6 +38541,9 @@ async def owner_preorder_deliver_begin(call: CallbackQuery, state: FSMContext):
     if row["preorder_status"]=="completed" or row["status"]=="completed":
         return await call.answer("Produk sudah pernah dikirim.",show_alert=True)
 
+    if row['shop_sending']:
+        return await safe_edit_or_answer(call,"Periksa penerimaan pesanan sebelumnya dengan pembeli sebelum mengulang.",
+            reply_markup=preorder_retry_controls(order_id,row['shop_sending']))
     await state.clear()
     await state.update_data(preorder_delivery_order_id=order_id)
     await state.set_state(OwnerState.preorder_delivery)
@@ -38137,11 +38577,16 @@ async def owner_preorder_delivery_input(message: Message, state: FSMContext, bot
 
     conn=db()
     row=conn.execute(
-        """SELECT o.*,p.fulfillment_mode,p.name AS product_name,v.name AS variant_name
+        """SELECT o.*,p.fulfillment_mode,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name
            FROM orders o JOIN products p ON p.id=o.product_id
            JOIN product_variants v ON v.id=o.variant_id WHERE o.id=?""",
         (order_id,)
     ).fetchone()
+    if row and row['payment_status']=='paid' and row['status']!='completed':
+        issue=shop_binding_issue(conn,row)
+        if issue:
+            await hold_shop_order(conn,row,bot,issue)
+            return await message.answer("Data pesanan perlu diperiksa.")
     conn.close()
     if not row or str(row["fulfillment_mode"] or "ready")!="preorder":
         await state.clear()
@@ -38153,6 +38598,12 @@ async def owner_preorder_delivery_input(message: Message, state: FSMContext, bot
         await state.clear()
         return await message.answer("ℹ️ Produk sudah pernah dikirim.")
 
+    claim=secrets.token_hex(12)
+    with closing(db()) as guard,guard:
+        claimed=guard.execute("""UPDATE orders SET shop_sending=? WHERE id=? AND user_id=?
+            AND payment_status='paid' AND fulfillment_status!='delivered' AND shop_sending IS NULL
+            AND status NOT IN ('completed','cancelled','refunded')""",(claim,order_id,row['user_id'])).rowcount
+    if not claimed:return await message.answer("Pengiriman sebelumnya sedang diproses atau perlu diperiksa.")
     try:
         await bot.send_message(
             int(row["user_id"]),
@@ -38168,7 +38619,13 @@ async def owner_preorder_delivery_input(message: Message, state: FSMContext, bot
             parse_mode="HTML"
         )
     except Exception as exc:
-        logging.exception("PO delivery send failed order=%s: %s",order_id,exc)
+        if isinstance(exc,(TelegramBadRequest,TelegramForbiddenError,TelegramRetryAfter)):
+            with closing(db()) as guard,guard:
+                guard.execute('UPDATE orders SET shop_sending=NULL WHERE id=? AND shop_sending=?',(order_id,claim))
+        else:
+            return await message.answer("Status pengiriman belum pasti. Periksa penerimaan dengan pembeli.",
+                reply_markup=preorder_retry_controls(order_id,claim))
+        logging.warning("PO delivery rejected order=%s",order_id)
         return await message.answer(
             "❌ Pengiriman ke user gagal. Order belum ditandai selesai. Silakan coba lagi."
         )
@@ -38184,7 +38641,7 @@ async def owner_preorder_delivery_input(message: Message, state: FSMContext, bot
            SET status='completed',
                fulfillment_status='delivered',
                preorder_status='completed',
-               delivery_text=?,
+               delivery_text=?,shop_sending=NULL,
                account_sent=1,
                delivery_sent_at=?,
                completed_at=?,
@@ -38490,7 +38947,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.77"
+EXPECTED_SOURCE_VERSION = "17.78"
 
 
 def source_integrity_self_test():

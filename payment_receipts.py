@@ -108,11 +108,17 @@ def wrapped(draw, value, face, width):
     return lines or ["-"]
 
 
+def fully_discounted_product(value):
+    return (value.get("method")=="WALLET" and value.get("category")=="Produk Digital"
+            and value["amount"]==0 and int(value.get("subtotal") or 0)>0
+            and value.get("discount")==value["subtotal"])
+
+
 def render_invoice(snapshot, *, simulation=False, inactive=False):
     """One layout for products, deposits, OTP and Sosmed; return a PNG in memory."""
     value = dict(snapshot)
     amount = int(value["amount"])
-    if amount <= 0:
+    if amount <= 0 and not fully_discounted_product(value):
         raise ValueError("A successful payment must have a positive amount")
     title, label_face, face, small = font(42, True), font(24, True), font(25), font(21)
     probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
@@ -425,7 +431,7 @@ class ReceiptService:
         # All selectors require durable confirmed payment state. Pending holds,
         # canceled invoices, failed purchases and unknown outcomes are excluded.
         return {
-            "order": "SELECT o.id AS entity_id FROM orders o WHERE o.payment_status='paid' AND o.payment_method!='OWNER_FREE' AND COALESCE(NULLIF(o.payment_total,0),o.total)>0 AND NOT EXISTS(SELECT 1 FROM tools_vip_purchases v WHERE v.order_id=o.id AND v.activated_at IS NULL) AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=o.id AND (a.state!='SUCCESS' OR a.delivered=0))",
+            "order": "SELECT o.id AS entity_id FROM orders o WHERE o.payment_status='paid' AND o.payment_method!='OWNER_FREE' AND (o.shop_binding IS NULL OR o.account_sent=1 OR o.preorder_status!='') AND COALESCE(NULLIF(o.payment_total,0),o.total)>0 AND NOT EXISTS(SELECT 1 FROM tools_vip_purchases v WHERE v.order_id=o.id AND v.activated_at IS NULL) AND NOT EXISTS(SELECT 1 FROM tools_am_once a WHERE a.order_id=o.id AND (a.state!='SUCCESS' OR a.delivered=0))",
             "topup": "SELECT t.id AS entity_id FROM topups t WHERE t.status='completed' AND NOT EXISTS(SELECT 1 FROM otp_payments p WHERE p.topup_id=t.id) AND NOT EXISTS(SELECT 1 FROM sosmed_payments p WHERE p.topup_id=t.id)",
             "otp_payment": "SELECT p.payment_id AS entity_id FROM otp_payments p WHERE p.paid_at IS NOT NULL",
             "otp_order": "SELECT o.id AS entity_id FROM otp_orders o JOIN otp_purchase_attempts a ON a.attempt_id=o.attempt_id WHERE a.state='CAPTURED' AND NOT EXISTS(SELECT 1 FROM otp_payments p WHERE p.attempt_id=o.attempt_id AND p.paid_at IS NOT NULL)",
@@ -448,10 +454,10 @@ class ReceiptService:
         if not eligible:
             return None
         if source == "order":
-            row = dict(conn.execute("SELECT o.*,p.name AS product_name,v.name AS variant_name FROM orders o LEFT JOIN products p ON p.id=o.product_id LEFT JOIN product_variants v ON v.id=o.variant_id WHERE o.id=?", (entity_id,)).fetchone())
+            row = dict(conn.execute("SELECT o.*,COALESCE(o.shop_product,p.name) AS product_name,COALESCE(o.shop_variant,v.name) AS variant_name FROM orders o LEFT JOIN products p ON p.id=o.product_id LEFT JOIN product_variants v ON v.id=o.variant_id WHERE o.id=?", (entity_id,)).fetchone())
             user = row["user_id"]
             result = dict(reference=self.host.invoice(row["id"]), category="Produk Digital", item=row["product_name"] or "Produk Digital",
-                variant=row["variant_name"], quantity=row["qty"], amount=row["payment_total"] or row["total"], subtotal=row["total"],
+                variant=row["variant_name"], quantity=row["qty"], amount=self.host.order_display_total(row), subtotal=row["total"],
                 discount=row["discount_amount"], unique_code=row["unique_code"], method=row["payment_method"],
                 paid_at=row["payment_verified_at"] or row["completed_at"] or row["created_at"])
             result["customer"] = self.customer(conn, user, row["username"])
@@ -501,7 +507,7 @@ class ReceiptService:
                 quantity=row["quantity"], amount=row["selling_price"], method="WALLET", paid_at=row["created_at"])
         if source not in {"order", "topup"}:
             result["customer"] = self.customer(conn, user)
-        if int(user) <= 0 or int(result["amount"]) <= 0:
+        if int(user) <= 0 or (int(result["amount"]) <= 0 and not fully_discounted_product(result)):
             raise ValueError("Invalid receipt identity/amount")
         result["user_id"] = int(user)
         # Never put raw provider response, credentials, OTP or wallet owner
