@@ -238,7 +238,7 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.78"
+BOT_VERSION = "17.79"
 SCHEMA_VERSION = 210
 
 CHECKOUT_TERMS_SHORT = (
@@ -11304,7 +11304,7 @@ def shop_reply_keyboard_record(value,scope):
     if not isinstance(value,dict):
         return None
     if (value.get("kind")!="shop_reply_keyboard" or value.get("scope")!=scope
-            or value.get("text")!="⌨️ Pilih menu atau ketik nomor produk."
+            or value.get("text") not in ("⌨️ Pilih menu.", "⌨️ Pilih menu atau ketik nomor produk.")
             or not isinstance(value.get("signature"),str)
             or not re.fullmatch(r"[0-9a-f]{64}",value["signature"])
             or type(value.get("message_id")) is not int
@@ -38947,7 +38947,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.78"
+EXPECTED_SOURCE_VERSION = "17.79"
 
 
 def source_integrity_self_test():
