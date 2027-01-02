@@ -238,7 +238,7 @@ STOCK_CHANNEL_ID = os.getenv("STOCK_CHANNEL_ID", "").strip()
 # Release policy: increment published releases; synchronize source, launcher and ZIP.
 # Deploy-ready releases include all runtime modules, tests and safe documentation.
 # Runtime data and credentials belong in encrypted full backups, not GitHub.
-BOT_VERSION = "17.79"
+BOT_VERSION = "17.80"
 SCHEMA_VERSION = 210
 
 CHECKOUT_TERMS_SHORT = (
@@ -11975,7 +11975,7 @@ class PurchaseRatingMiddleware(BaseMiddleware):
         message=event if isinstance(event,Message) else getattr(event,'message',None)
         user=getattr(getattr(event,'from_user',None),'id',None)
         command=data.get('command')
-        owner_context=(getattr(command,'command','') in {'owner','tools'}
+        owner_context=(getattr(command,'command','') in {'owner','tools','am'}
             or str(getattr(event,'data','') or '').startswith(('owner:','tools:','toolsaccess','bankacct:','aqris:a:'))
             or str(data.get('raw_state') or '').startswith('OwnerState:')
             or str(getattr(getattr(data.get('handler'),'callback',None),'__name__','')).startswith('owner_'))
@@ -20935,7 +20935,7 @@ async def owner_tools_access_stale_callback(call: CallbackQuery,state: FSMContex
     await safe_callback_notice(call,"Buka pengaturan akses terbaru.")
 
 
-@router.message(Command("tools"))
+@router.message(Command("tools", "am"))
 async def owner_tools_command(message: Message,state: FSMContext):
     if not is_owner(message.from_user.id):
         return await user_tools_command(message,state)
@@ -38947,7 +38947,7 @@ async def silent_recovery_loop(bot: Bot):
 
 
 
-EXPECTED_SOURCE_VERSION = "17.79"
+EXPECTED_SOURCE_VERSION = "17.80"
 
 
 def source_integrity_self_test():
